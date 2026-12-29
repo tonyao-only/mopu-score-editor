@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /**
- * 锚点列表编辑器：按序展示（序号 = 规范序列位次），支持改标签、
- * 序列前移/后移、指定其后插入、删除；分组支持行文本批量赋值。
+ * 锚点序列面板：行域分组网格（二维索引 行R-列C）+ 行域管理 + 独立内容。
+ * 每格 = 锚点图标 + 位置索引 + 识别值（只读）；操作：移序/指定插入/设基准/删除。
+ * 画布↔序列双向联动：选中即互跳定位（详见 IB-20261229-010）。
  */
 import { computed, nextTick, ref, watch } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
-import { META_KIND_NAMES, type MetaKind } from '@/domain/jianpu';
+import { colIndexOf, META_KIND_NAMES, type MetaKind } from '@/domain/jianpu';
 
 const store = useJianpuStore();
 
@@ -23,6 +24,129 @@ watch(
     });
   },
 );
+
+interface Row {
+  id: string;
+  /** 位置索引：域内列序（1 起）；未入域为 -1（显示全局序号） */
+  col: number;
+  page: number;
+  line: number;
+  domainId: string | null;
+  label: string;
+  source: 'auto' | 'manual';
+  isBase: boolean;
+}
+
+interface Group {
+  key: string;
+  title: string;
+  domainId: string | null;
+  page: number;
+  line: number;
+  rows: Row[];
+}
+
+const groups = computed<Group[]>(() => {
+  const out: Group[] = [];
+  const seen = new Set<string>();
+  const rowOf = (domainId: string | null): number => {
+    if (!domainId) return -1;
+    return store.doc.domains.findIndex((d) => d.id === domainId) + 1;
+  };
+  const push = (a: (typeof store.doc.anchors)[number]) => {
+    const key = a.domainId ?? `raw-${a.page}:${a.line}`;
+    let g = out.find((e) => e.key === key);
+    if (!g) {
+      g = {
+        key,
+        title:
+          a.domainId != null
+            ? `行域 R${rowOf(a.domainId)} · 第 ${a.page + 1} 页`
+            : `未入域 · 第 ${a.page + 1} 页${a.line >= 0 ? ` · 识别行 ${a.line + 1}` : ''}`,
+        domainId: a.domainId,
+        page: a.page,
+        line: a.line,
+        rows: [],
+      };
+      out.push(g);
+    }
+    const dom = a.domainId
+      ? store.doc.domains.find((d) => d.id === a.domainId)
+      : null;
+    g.rows.push({
+      id: a.id,
+      col: colIndexOf(store.doc, a.id),
+      page: a.page,
+      line: a.line,
+      domainId: a.domainId,
+      label: a.label,
+      source: a.source,
+      isBase: !!dom && dom.baseAnchorId === a.id,
+    });
+    seen.add(key);
+  };
+  store.doc.anchors.forEach((a) => push(a));
+  return out;
+});
+
+/** 行域管理列表 */
+const domainsView = computed(() =>
+  store.doc.domains.map((d, i) => ({
+    id: d.id,
+    row: i + 1,
+    page: d.page,
+    count: store.doc.anchors.filter((a) => a.domainId === d.id).length,
+    hasBase: !!d.baseAnchorId,
+  })),
+);
+
+const batchKey = ref<string | null>(null);
+const batchText = ref('');
+
+function selectRow(r: Row) {
+  if (r.page !== store.currentPage) store.gotoPage(r.page);
+  store.selectAnchor(r.id);
+  store.setEditMode('none');
+}
+
+function toggleBatch(key: string) {
+  if (batchKey.value === key) {
+    batchKey.value = null;
+  } else {
+    batchKey.value = key;
+    batchText.value = '';
+  }
+}
+
+function applyBatch(g: Group) {
+  if (g.domainId) store.assignDomainText(g.domainId, batchText.value);
+  else store.assignGroupText(g.page, g.line, batchText.value);
+  batchKey.value = null;
+  batchText.value = '';
+}
+
+function insertAfter(r: Row) {
+  store.setPendingAfter(r.id);
+}
+
+function remove(r: Row) {
+  store.deleteAnchor(r.id);
+}
+
+function setBase(r: Row) {
+  store.setDomainBase(r.id);
+}
+
+function selectDomain(id: string) {
+  const d = store.doc.domains.find((e) => e.id === id);
+  if (d && d.page !== store.currentPage) store.gotoPage(d.page);
+  store.selectDomain(id);
+  store.setEditMode('none');
+}
+
+function deleteDomain(id: string) {
+  store.deleteDomain(id);
+}
 
 /** 面板宽度拖拽（记忆到 localStorage） */
 const LS_WIDTH_KEY = 'score-editor:al-width';
@@ -47,92 +171,6 @@ function onResizeDown(e: PointerEvent) {
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', up);
 }
-
-interface Row {
-  id: string;
-  seq: number;
-  page: number;
-  line: number;
-  label: string;
-  source: 'auto' | 'manual';
-}
-
-interface Group {
-  key: string;
-  page: number;
-  line: number;
-  rows: Row[];
-}
-
-const groups = computed<Group[]>(() => {
-  const out: Group[] = [];
-  let cur: Group | null = null;
-  store.doc.anchors.forEach((a, i) => {
-    const key = `${a.page}:${a.line}`;
-    if (!cur || cur.key !== key) {
-      cur = {
-        key,
-        page: a.page,
-        line: a.line,
-        rows: [],
-      };
-      out.push(cur);
-    }
-    cur.rows.push({
-      id: a.id,
-      seq: i + 1,
-      page: a.page,
-      line: a.line,
-      label: a.label,
-      source: a.source,
-    });
-  });
-  return out;
-});
-
-const batchKey = ref<string | null>(null);
-const batchText = ref('');
-
-function groupTitle(g: Group): string {
-  const lineName = g.line >= 0 ? `识别行 ${g.line + 1}` : '手动锚点';
-  return `第 ${g.page + 1} 页 · ${lineName}`;
-}
-
-function selectRow(r: Row) {
-  if (r.page !== store.currentPage) store.gotoPage(r.page);
-  store.selectAnchor(r.id);
-  store.setAddMode(false);
-}
-
-function toggleBatch(key: string) {
-  if (batchKey.value === key) {
-    batchKey.value = null;
-  } else {
-    batchKey.value = key;
-    batchText.value = '';
-  }
-}
-
-function applyBatch(g: Group) {
-  store.assignGroupText(g.page, g.line, batchText.value);
-  batchKey.value = null;
-  batchText.value = '';
-}
-
-function insertAfter(r: Row) {
-  store.setPendingAfter(r.id);
-}
-
-function remove(r: Row) {
-  store.deleteAnchor(r.id);
-}
-
-function selectMeta(id: string) {
-  const m = store.doc.metas.find((e) => e.id === id);
-  if (m && m.page !== store.currentPage) store.gotoPage(m.page);
-  store.selectMeta(id);
-  store.setAddMode(false);
-}
 </script>
 
 <template>
@@ -143,8 +181,31 @@ function selectMeta(id: string) {
       <span v-if="store.pendingAfterId" class="pending-tip">指定插入模式</span>
     </div>
     <p v-if="!groups.length" class="al-empty">
-      暂无锚点：导入图片后「自动识别本页」，或开启「添加锚点」手动放置。
+      暂无锚点：导入图片后「自动识别本页」（自动生成行域），或「＋行域」→「＋锚点」手动构建。
     </p>
+
+    <!-- 行域管理：新增/删除/选中；锚点编辑仅在域内生效 -->
+    <div v-if="store.doc.domains.length" class="domain-sec">
+      <div class="ds-head">行域（{{ store.domainCount }}）</div>
+      <div
+        v-for="d in domainsView"
+        :key="d.id"
+        class="domain-row"
+        :class="{ sel: d.id === store.selectedDomainId }"
+        @click="selectDomain(d.id)"
+      >
+        <span class="d-name">R{{ d.row }}</span>
+        <span class="d-info">第 {{ d.page + 1 }} 页 · {{ d.count }} 锚点{{ d.hasBase ? ' · 已设基准' : '' }}</span>
+        <span class="ops" @click.stop>
+          <button
+            class="mini danger"
+            type="button"
+            title="删除行域（含其锚点）"
+            @click="deleteDomain(d.id)"
+          >✕</button>
+        </span>
+      </div>
+    </div>
 
     <!-- 独立内容（调号/拍号/速度等，不参与锚点序列） -->
     <div v-if="store.doc.metas.length" class="meta-sec">
@@ -154,7 +215,7 @@ function selectMeta(id: string) {
         :key="m.id"
         class="meta-row"
         :class="{ sel: m.id === store.selectedMetaId }"
-        @click="selectMeta(m.id)"
+        @click="store.selectMeta(m.id)"
       >
         <select
           class="m-kind"
@@ -185,7 +246,7 @@ function selectMeta(id: string) {
 
     <div v-for="g in groups" :key="g.key" class="group">
       <div class="g-head">
-        <span class="g-title">{{ groupTitle(g) }}</span>
+        <span class="g-title">{{ g.title }}</span>
         <span class="g-count">{{ g.rows.length }}</span>
         <button class="mini" type="button" @click="toggleBatch(g.key)">批量赋值</button>
       </div>
@@ -197,7 +258,7 @@ function selectMeta(id: string) {
         ></textarea>
         <button class="mini primary" type="button" @click="applyBatch(g)">按序应用</button>
       </div>
-      <!-- 网格：每格 = 锚点图标 + 序号 + 识别值，紧凑不堆叠 -->
+      <!-- 网格：每格 = 锚点图标 + 二维位置索引 + 识别值（只读） -->
       <div class="agrid">
         <div
           v-for="r in g.rows"
@@ -205,7 +266,7 @@ function selectMeta(id: string) {
           :key="r.id"
           class="cell"
           :class="{ sel: r.id === store.selectedAnchorId }"
-          :title="`序号 ${r.seq} · ${r.source === 'manual' ? '手动' : '自动识别'}`"
+          :title="`位置 ${r.col >= 0 ? `R${g.title.match(/R(\d+)/)?.[1] ?? '?'}` : '#'}-${r.col >= 0 ? r.col : ''} · ${r.isBase ? '基准锚点 · ' : ''}${r.source === 'manual' ? '手动' : '自动识别'}`"
           @click="selectRow(r)"
         >
           <div class="cell-top">
@@ -216,13 +277,21 @@ function selectMeta(id: string) {
                 <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
               </svg>
             </span>
-            <span class="seq">{{ r.seq }}</span>
+            <span class="seq">{{ r.col >= 0 ? r.col : store.doc.anchors.findIndex((e) => e.id === r.id) + 1 }}</span>
+            <span v-if="r.isBase" class="base-mark" title="基准锚点：决定域内所有锚点 y">基</span>
           </div>
           <span class="label" :class="{ empty: !r.label }">{{ r.label || (r.source === 'auto' ? '待补' : '手动') }}</span>
           <span class="ops" @click.stop>
             <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
             <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
             <button class="mini" type="button" title="在此锚点之后插入新锚点" @click="insertAfter(r)">⤵</button>
+            <button
+              v-if="r.domainId"
+              class="mini base"
+              type="button"
+              title="设为基准锚点（域内所有锚点 y 对齐到它）"
+              @click="setBase(r)"
+            >⌖</button>
             <button class="mini danger" type="button" title="删除锚点" @click="remove(r)">✕</button>
           </span>
         </div>
@@ -278,6 +347,42 @@ function selectMeta(id: string) {
   color: var(--text-muted);
   font-size: 13px;
 }
+/* ---- 行域管理 ---- */
+.domain-sec {
+  border-bottom: 1px solid var(--border);
+  background: rgba(37, 99, 235, 0.04);
+}
+.ds-head {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.domain-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.domain-row:hover {
+  background: var(--hover);
+}
+.domain-row.sel {
+  background: var(--hover);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.d-name {
+  font-weight: 700;
+  color: var(--accent);
+  min-width: 26px;
+}
+.d-info {
+  flex: 1;
+  color: var(--text-muted);
+}
+/* ---- 独立内容 ---- */
 .meta-sec {
   border-bottom: 1px solid var(--border);
   background: rgba(217, 119, 6, 0.05);
@@ -326,16 +431,6 @@ function selectMeta(id: string) {
   border-color: #d97706;
   background: var(--bg);
 }
-.meta-row .ops {
-  display: flex;
-  gap: 3px;
-  opacity: 0;
-  transition: opacity 0.12s;
-}
-.meta-row:hover .ops,
-.meta-row.sel .ops {
-  opacity: 1;
-}
 .group {
   border-bottom: 1px solid var(--border);
 }
@@ -356,6 +451,31 @@ function selectMeta(id: string) {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0 7px;
+}
+.mini {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10px;
+  border-radius: 4px;
+  padding: 0 4px;
+  cursor: pointer;
+  line-height: 15px;
+}
+.mini:hover {
+  background: var(--hover);
+}
+.mini.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.mini.base {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+.mini.danger {
+  color: #d9534f;
 }
 .batch {
   padding: 8px 12px;
@@ -438,6 +558,14 @@ function selectMeta(id: string) {
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+.base-mark {
+  font-size: 9px;
+  line-height: 13px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+}
 .label {
   width: 100%;
   text-align: center;
@@ -458,32 +586,14 @@ function selectMeta(id: string) {
   inset: 0 0 auto 0;
   display: none;
   justify-content: center;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 1px 0;
   background: color-mix(in srgb, var(--surface) 88%, transparent);
   border-radius: 7px 7px 0 0;
+  z-index: 2;
 }
 .cell:hover .ops {
   display: flex;
-}
-.mini {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 10px;
-  border-radius: 4px;
-  padding: 0 4px;
-  cursor: pointer;
-  line-height: 15px;
-}
-.mini:hover {
-  background: var(--hover);
-}
-.mini.primary {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.mini.danger {
-  color: #d9534f;
 }
 </style>

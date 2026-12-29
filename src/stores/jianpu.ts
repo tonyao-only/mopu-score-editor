@@ -5,16 +5,19 @@
 import { defineStore, acceptHMRUpdate } from 'pinia';
 import {
   clamp01,
-  cmpReading,
+  cmpReadingDoc,
+  colIndexOf,
   insertAnchorAfter,
   insertAnchorsReadingOrder,
   makeAnchor,
   newId,
   removeAnchor,
+  rowIndexOf,
   shiftAnchor,
   type JianpuAnchor,
   type JianpuDoc,
   type JianpuMeta,
+  type JianpuRowDomain,
   type MetaKind,
 } from '@/domain/jianpu';
 import { runDetect } from '@/domain/jianpuDetectClient';
@@ -23,7 +26,54 @@ import type { DetectResultLine } from '@/domain/jianpuDetect';
 const LS_KEY = 'score-editor:jianpu:doc:v1';
 
 function emptyDoc(): JianpuDoc {
-  return { id: newId(), title: '未命名简谱', pages: [], anchors: [], metas: [] };
+  return { id: newId(), title: '未命名简谱', pages: [], anchors: [], domains: [], metas: [] };
+}
+
+/**
+ * 迁移：补 domains 字段；旧锚点无 domainId —— 按 (page, line) 分组
+ * 自动生成行域（包住锚点的虚线框）并指派，使旧数据立即获得二维索引与可编辑性。
+ */
+function migrateDoc(doc: JianpuDoc): JianpuDoc {
+  if (!Array.isArray(doc.domains)) doc.domains = [];
+  const byGroup = new Map<string, JianpuAnchor[]>();
+  for (const a of doc.anchors) {
+    if (a.domainId) continue;
+    if (a.line >= 0) {
+      const key = `${a.page}:${a.line}`;
+      const list = byGroup.get(key) ?? [];
+      list.push(a);
+      byGroup.set(key, list);
+    }
+  }
+  for (const [, list] of byGroup) {
+    const xs = list.map((a) => a.x);
+    const ys = list.map((a) => a.y).sort((p, q) => p - q);
+    const cy = ys[ys.length >> 1];
+    const dom: JianpuRowDomain = {
+      id: newId(),
+      page: list[0].page,
+      x: clamp01(Math.min(...xs) - 0.02),
+      y: clamp01(cy - 0.055),
+      w: Math.max(0.05, Math.max(...xs) - Math.min(...xs) + 0.04),
+      h: 0.11,
+      baseAnchorId: null,
+      source: 'auto',
+    };
+    doc.domains.push(dom);
+    for (const a of list) a.domainId = dom.id;
+    dom.baseAnchorId = [...list].sort((p, q) => p.x - q.x)[0].id;
+    syncDomainY(doc, dom, dom.baseAnchorId);
+  }
+  return doc;
+}
+
+/** 域内所有锚点 y 对齐到指定基准锚点的 y（数据层纯函数） */
+function syncDomainY(doc: JianpuDoc, dom: JianpuRowDomain, baseAnchorId: string): void {
+  const base = doc.anchors.find((e) => e.id === baseAnchorId);
+  if (!base) return;
+  for (const a of doc.anchors) {
+    if (a.domainId === dom.id) a.y = base.y;
+  }
 }
 
 function loadDoc(): JianpuDoc | null {
@@ -36,7 +86,7 @@ function loadDoc(): JianpuDoc | null {
     }
     // 旧版本数据无 metas 字段，兼容补齐
     if (!Array.isArray(doc.metas)) doc.metas = [];
-    return doc;
+    return migrateDoc(doc);
   } catch {
     return null;
   }
@@ -73,8 +123,10 @@ export const useJianpuStore = defineStore('jianpu', {
     doc: loadDoc() ?? emptyDoc(),
     currentPage: 0,
     selectedAnchorId: null as string | null,
-    /** 添加模式：点击画布即生成锚点 */
-    addMode: false,
+    /** 画布编辑模式：无 / 新增锚点 / 删除锚点 / 新增行域 */
+    editMode: 'none' as 'none' | 'addAnchor' | 'delAnchor' | 'addDomain',
+    /** 当前选中的行域 id */
+    selectedDomainId: null as string | null,
     /** 画布覆盖层：是否显示音符锚点（独立内容始终显示） */
     showAnchors: true,
     /** 当前选中的独立内容 id */
@@ -102,6 +154,9 @@ export const useJianpuStore = defineStore('jianpu', {
     },
     metaCount(state): number {
       return state.doc.metas.length;
+    },
+    domainCount(state): number {
+      return state.doc.domains.length;
     },
     /** 当前页锚点数（工具栏「清空本页」可用性） */
     pageAnchorsCount(state): number {
@@ -247,10 +302,35 @@ export const useJianpuStore = defineStore('jianpu', {
           });
           continue;
         }
-        for (const t of line.tokens) {
-          // 只为数字符号落锚：小节线/延时线/孤立小点不生成锚点
+        // 为该谱行创建（或复用）行域：二维位置索引的「行」维度
+        const digits = line.tokens.filter((t) => t.kind === 'digit');
+        if (!digits.length) continue;
+        const ys = digits.map((t) => (t.y0 + t.y1) / 2).sort((p, q) => p - q);
+        const lineMidY = ys[ys.length >> 1];
+        // 同页同来源的既有自动行域，中心 y 接近则复用（重复接受不重建）
+        let dom = this.doc.domains.find(
+          (d) =>
+            d.page === pageIdx &&
+            d.source === 'auto' &&
+            Math.abs(d.y + d.h / 2 - lineMidY) < 0.045,
+        );
+        if (!dom) {
+          const xs0 = Math.min(...digits.map((t) => t.x0));
+          const xs1 = Math.max(...digits.map((t) => t.x1));
+          dom = {
+            id: newId(),
+            page: pageIdx,
+            x: clamp01(xs0 - 0.015),
+            y: clamp01(lineMidY - 0.055),
+            w: Math.max(0.05, xs1 - xs0 + 0.03),
+            h: 0.11,
+            baseAnchorId: null,
+            source: 'auto',
+          };
+          this.doc.domains.push(dom);
+        }
+        for (const t of digits) {
           // 锚点 y = 数字符号垂直中心（图标圆环套在数字上，对齐数字位置）
-          if (t.kind !== 'digit') continue;
           const nx = clamp01((t.x0 + t.x1) / 2);
           const ny = clamp01((t.y0 + t.y1) / 2);
           if (nearDup(nx, ny)) {
@@ -261,6 +341,7 @@ export const useJianpuStore = defineStore('jianpu', {
             makeAnchor({
               page: pageIdx,
               line: li,
+              domainId: dom.id,
               label: t.label ?? '',
               x: nx,
               y: ny,
@@ -277,12 +358,20 @@ export const useJianpuStore = defineStore('jianpu', {
       }
       if (created.length) insertAnchorsReadingOrder(this.doc, created);
       if (createdMetas.length) this.doc.metas.push(...createdMetas);
-      // 同一识别行的锚点 y 一致化（取该行锚点 y 中位数），形成整齐的横向网格
-      for (const li of this.selectedLines) {
-        this.alignLineY(pageIdx, li);
+      // 新入域且无基准的行域：以最左锚点为基准锚点，域内 y 全部对齐
+      for (const dom of this.doc.domains) {
+        if (dom.baseAnchorId) continue;
+        const members = this.doc.anchors
+          .filter((a) => a.domainId === dom.id)
+          .sort((p, q) => p.x - q.x);
+        if (members.length) {
+          dom.baseAnchorId = members[0].id;
+          syncDomainY(this.doc, dom, dom.baseAnchorId);
+        }
       }
       this.doc.anchors = [...this.doc.anchors];
       this.doc.metas = [...this.doc.metas];
+      this.doc.domains = [...this.doc.domains];
       const parts: string[] = [];
       const labeled = created.filter((a) => a.label).length;
       if (created.length) {
@@ -297,14 +386,16 @@ export const useJianpuStore = defineStore('jianpu', {
       this.lastMessage = parts.join('；');
     },
 
-    /** 清空当前页全部锚点（重新识别前用） */
+    /** 清空当前页全部锚点与行域（重新识别前用） */
     clearPageAnchors() {
       const before = this.doc.anchors.length;
       this.doc.anchors = this.doc.anchors.filter((a) => a.page !== this.currentPage);
+      this.doc.domains = this.doc.domains.filter((d) => d.page !== this.currentPage);
       const removed = before - this.doc.anchors.length;
       this.selectedAnchorId = null;
+      this.selectedDomainId = null;
       this.lastMessage = removed
-        ? `已清空本页 ${removed} 个锚点`
+        ? `已清空本页 ${removed} 个锚点${this.doc.domains.length ? '' : '（含行域）'}`
         : '本页没有锚点';
     },
 
@@ -327,8 +418,23 @@ export const useJianpuStore = defineStore('jianpu', {
         return;
       }
       this.doc.anchors = kept;
+      this.reassignBases();
       this.selectedAnchorId = null;
       this.lastMessage = `已移除 ${removed} 个重复锚点（其后序号已重排）`;
+    },
+
+    /** 无基准（或基准已失联）的行域：以域内最左锚点补位并同步 y */
+    reassignBases() {
+      for (const dom of this.doc.domains) {
+        const members = this.doc.anchors
+          .filter((a) => a.domainId === dom.id)
+          .sort((p, q) => p.x - q.x);
+        if (!members.length) continue;
+        if (!dom.baseAnchorId || !members.some((a) => a.id === dom.baseAnchorId)) {
+          dom.baseAnchorId = members[0].id;
+        }
+        syncDomainY(this.doc, dom, dom.baseAnchorId);
+      }
     },
 
     selectMeta(id: string | null) {
@@ -356,29 +462,53 @@ export const useJianpuStore = defineStore('jianpu', {
       this.selectedLines = [];
     },
 
-    setAddMode(on: boolean) {
-      this.addMode = on;
-      if (!on) this.pendingAfterId = null;
+    /** 编辑模式切换；离开新增锚点模式清除指定插入状态 */
+    setEditMode(mode: 'none' | 'addAnchor' | 'delAnchor' | 'addDomain') {
+      this.editMode = mode;
+      if (mode !== 'addAnchor') this.pendingAfterId = null;
+      if (mode === 'addDomain') this.selectedDomainId = null;
     },
 
     /** 指定「在某锚点之后插入」；下次画布点击在同页生效 */
     setPendingAfter(id: string) {
       this.pendingAfterId = id;
-      this.addMode = true;
+      this.editMode = 'addAnchor';
       const a = this.doc.anchors.find((e) => e.id === id);
       if (a && a.page !== this.currentPage) this.currentPage = a.page;
       this.selectedAnchorId = id;
-      this.lastMessage = '请在画布上点击新锚点位置（将插入选中锚点之后）';
+      this.lastMessage = '请在画布上行域内点击新锚点位置（将插入选中锚点之后）';
     },
 
-    /** 画布点击落锚：优先指定位置（同页），否则按读序插入 */
+    /**
+     * 画布点击落锚（新增锚点模式）：必须落在行域内。
+     * 域有基准锚点 → 新锚点 y = 基准 y；空域首个锚点自动成为基准。
+     * 指定插入（pendingAfterId）优先，否则按读序插入；域内列序自动重排。
+     */
     addAnchorAt(page: number, nx: number, ny: number) {
+      const x = clamp01(nx);
+      const y = clamp01(ny);
+      const dom = this.doc.domains.find(
+        (d) =>
+          d.page === page &&
+          x >= d.x &&
+          x <= d.x + d.w &&
+          y >= d.y &&
+          y <= d.y + d.h,
+      );
+      if (!dom) {
+        this.lastMessage = '请在行域（虚线框）内点击添加锚点；空白区域可先「＋行域」';
+        return;
+      }
+      const base = dom.baseAnchorId
+        ? this.doc.anchors.find((e) => e.id === dom.baseAnchorId)
+        : null;
       const anchor = makeAnchor({
         page,
         line: -1,
+        domainId: dom.id,
         label: '',
-        x: clamp01(nx),
-        y: clamp01(ny),
+        x,
+        y: base ? base.y : y,
         source: 'manual',
       });
       let placed = false;
@@ -390,10 +520,15 @@ export const useJianpuStore = defineStore('jianpu', {
       }
       if (!placed) insertAnchorsReadingOrder(this.doc, [anchor]);
       this.doc.anchors = [...this.doc.anchors];
+      if (!dom.baseAnchorId) {
+        dom.baseAnchorId = anchor.id;
+        this.lastMessage = '已插入锚点并设为该行域基准锚点';
+      } else {
+        this.lastMessage = `已插入锚点（行域 ${rowIndexOf(this.doc, dom.id)} · 列 ${colIndexOf(this.doc, anchor.id)}）`;
+      }
       this.pendingAfterId = null;
-      this.addMode = false;
+      this.editMode = 'none';
       this.selectedAnchorId = anchor.id;
-      this.lastMessage = `已插入锚点（第 ${this.doc.anchors.findIndex((e) => e.id === anchor.id) + 1} 位）`;
     },
 
     selectAnchor(id: string | null) {
@@ -425,9 +560,20 @@ export const useJianpuStore = defineStore('jianpu', {
       if (!a) return;
       if (patch.x !== undefined) a.x = clamp01(patch.x);
       if (patch.y !== undefined) {
-        // 同行一致性：识别行锚点拖拽时 y 锁定到该行规范 y（x 自由微调）
-        const cy = this.lineCanonicalY(a.page, a.line);
-        a.y = cy ?? clamp01(patch.y);
+        const dom = a.domainId
+          ? this.doc.domains.find((d) => d.id === a.domainId)
+          : null;
+        if (dom?.baseAnchorId === a.id) {
+          // 拖的是基准锚点：域内所有锚点 y 跟随
+          a.y = clamp01(patch.y);
+          syncDomainY(this.doc, dom, a.id);
+        } else if (dom?.baseAnchorId) {
+          const base = this.doc.anchors.find((e) => e.id === dom.baseAnchorId);
+          if (base) a.y = base.y; // 域内非基准锚点 y 锁定到基准
+          else a.y = clamp01(patch.y);
+        } else {
+          a.y = clamp01(patch.y); // 未入域/无基准：y 自由
+        }
       }
       if (patch.label !== undefined) a.label = patch.label;
       if (patch.line !== undefined) a.line = patch.line;
@@ -437,14 +583,112 @@ export const useJianpuStore = defineStore('jianpu', {
       const a = this.doc.anchors.find((e) => e.id === id);
       if (!a) return;
       a.x = clamp01(a.x + dx * step);
-      if (a.line < 0) a.y = clamp01(a.y + dy * step);
+      const dom = a.domainId
+        ? this.doc.domains.find((d) => d.id === a.domainId)
+        : null;
+      const yLocked = dom != null && dom.baseAnchorId != null && dom.baseAnchorId !== a.id;
+      if (!yLocked && dy !== 0) {
+        this.updateAnchor(id, { y: a.y + dy * step });
+      }
     },
 
     deleteAnchor(id: string) {
       removeAnchor(this.doc, id);
       this.doc.anchors = [...this.doc.anchors];
+      // 基准锚点被删：域内最左锚点补位并同步 y
+      this.reassignBases();
       if (this.selectedAnchorId === id) this.selectedAnchorId = null;
-      this.lastMessage = '已删除锚点（其后序号已重排）';
+      this.lastMessage = '已删除锚点（域内列序自动重排）';
+    },
+
+    // ---- 行域 ----
+
+    /** 新增行域：以点击点为中心创建默认大小虚线框，进入可拖动/拉伸状态 */
+    addDomainAt(page: number, nx: number, ny: number) {
+      const x = clamp01(nx);
+      const y = clamp01(ny);
+      const w = 0.4;
+      const h = 0.11;
+      const dom: JianpuRowDomain = {
+        id: newId(),
+        page,
+        x: clamp01(x - w / 2),
+        y: clamp01(y - h / 2),
+        w,
+        h,
+        baseAnchorId: null,
+        source: 'manual',
+      };
+      this.doc.domains.push(dom);
+      this.doc.domains = [...this.doc.domains];
+      this.selectedDomainId = dom.id;
+      this.editMode = 'none';
+      this.lastMessage = '已新建行域：拖动虚线框移动，拖四边调大小；切换「＋锚点」在域内添加锚点';
+    },
+
+    updateDomainRect(
+      id: string,
+      patch: Partial<Pick<JianpuRowDomain, 'x' | 'y' | 'w' | 'h'>>,
+    ) {
+      const d = this.doc.domains.find((e) => e.id === id);
+      if (!d) return;
+      if (patch.x !== undefined) d.x = clamp01(patch.x);
+      if (patch.y !== undefined) d.y = clamp01(patch.y);
+      if (patch.w !== undefined) d.w = Math.max(0.02, Math.min(patch.w, 1 - d.x));
+      if (patch.h !== undefined) d.h = Math.max(0.02, Math.min(patch.h, 1 - d.y));
+    },
+
+    deleteDomain(id: string) {
+      const dom = this.doc.domains.find((e) => e.id === id);
+      if (!dom) return;
+      const n = this.doc.anchors.filter((a) => a.domainId === id).length;
+      this.doc.anchors = this.doc.anchors.filter((a) => a.domainId !== id);
+      this.doc.domains = this.doc.domains.filter((d) => d.id !== id);
+      if (this.selectedDomainId === id) this.selectedDomainId = null;
+      if (this.selectedAnchorId && n) {
+        const still = this.doc.anchors.some((a) => a.id === this.selectedAnchorId);
+        if (!still) this.selectedAnchorId = null;
+      }
+      this.lastMessage = `已删除行域${n ? `（含其锚点 ${n} 个）` : ''}（行序自动重排）`;
+    },
+
+    selectDomain(id: string | null) {
+      this.selectedDomainId = id;
+      if (id) {
+        this.selectedAnchorId = null;
+        this.selectedMetaId = null;
+      }
+    },
+
+    /** 设置基准锚点：域内所有锚点 y 对齐到它的 y */
+    setDomainBase(anchorId: string) {
+      const a = this.doc.anchors.find((e) => e.id === anchorId);
+      const dom = a?.domainId
+        ? this.doc.domains.find((d) => d.id === a.domainId)
+        : null;
+      if (!a || !dom) {
+        this.lastMessage = '该锚点不在行域内，无法设为基准';
+        return;
+      }
+      dom.baseAnchorId = a.id;
+      syncDomainY(this.doc, dom, a.id);
+      this.doc.anchors = [...this.doc.anchors];
+      this.lastMessage = `已设为行域 ${rowIndexOf(this.doc, dom.id)} 的基准锚点（域内所有锚点 y 已对齐）`;
+    },
+
+    /** 行域内锚点 y 一致化：有基准对齐基准，无基准取中位数 */
+    alignDomainY(domainId: string) {
+      const dom = this.doc.domains.find((d) => d.id === domainId);
+      if (!dom) return;
+      if (dom.baseAnchorId) {
+        syncDomainY(this.doc, dom, dom.baseAnchorId);
+        return;
+      }
+      const members = this.doc.anchors.filter((a) => a.domainId === domainId);
+      if (!members.length) return;
+      const ys = members.map((a) => a.y).sort((p, q) => p - q);
+      const cy = ys[ys.length >> 1];
+      for (const a of members) a.y = cy;
     },
 
     moveAnchorUp(id: string) {
@@ -457,19 +701,31 @@ export const useJianpuStore = defineStore('jianpu', {
       this.doc.anchors = [...this.doc.anchors];
     },
 
-    /** 行文本批量赋值：按序把空格分隔的音符文本依次填入该行锚点 */
+    /** 行文本批量赋值（遗留：按识别行分组） */
     assignGroupText(page: number, line: number, text: string) {
+      const targets = this.doc.anchors
+        .filter((a) => a.page === page && a.line === line && !a.domainId)
+        .sort((p, q) => p.x - q.x);
+      return this.fillTexts(targets, text, '该行');
+    },
+
+    /** 行域文本批量赋值：按域内 x 序依次填入音符文本 */
+    assignDomainText(domainId: string, text: string) {
+      const targets = this.doc.anchors
+        .filter((a) => a.domainId === domainId)
+        .sort((p, q) => p.x - q.x);
+      return this.fillTexts(targets, text, '该行域');
+    },
+
+    fillTexts(targets: JianpuAnchor[], text: string, scope: string) {
       const tokens = text.trim().split(/[\s,，、]+/).filter(Boolean);
-      const targets = this.doc.anchors.filter(
-        (a) => a.page === page && a.line === line,
-      );
       const n = Math.min(tokens.length, targets.length);
       for (let i = 0; i < n; i++) targets[i].label = tokens[i];
       this.doc.anchors = [...this.doc.anchors];
       this.lastMessage =
         tokens.length === targets.length
           ? `已赋值 ${n} 个锚点`
-          : `已赋值 ${n} 个；文本 ${tokens.length} 个 / 锚点 ${targets.length} 个，数量不一致请核对`;
+          : `已赋值 ${n} 个；文本 ${tokens.length} 个 / ${scope}锚点 ${targets.length} 个，数量不一致请核对`;
       return { assigned: n, tokens: tokens.length, targets: targets.length };
     },
 
@@ -487,14 +743,16 @@ export const useJianpuStore = defineStore('jianpu', {
       this.doc = emptyDoc();
       this.currentPage = 0;
       this.selectedAnchorId = null;
+      this.selectedDomainId = null;
+      this.editMode = 'none';
       this.clearDetection();
       this.lastMessage = '已新建空白简谱文档';
     },
 
-    /** 读序校验：锚点是否严格按 (page, y, x) 升序（用于提示乱序） */
+    /** 读序校验：锚点数组是否严格按读序升序（页→行域→域内 x） */
     isReadingOrder(): boolean {
       for (let i = 1; i < this.doc.anchors.length; i++) {
-        if (cmpReading(this.doc.anchors[i - 1], this.doc.anchors[i]) > 0) {
+        if (cmpReadingDoc(this.doc, this.doc.anchors[i - 1], this.doc.anchors[i]) > 0) {
           return false;
         }
       }

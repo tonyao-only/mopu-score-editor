@@ -1,12 +1,16 @@
 <script setup lang="ts">
 /**
- * 简谱画布：页面图片 + 识别预览框 + 锚点覆盖层。
- * 交互：Ctrl/Alt+滚轮缩放；添加模式下点击画布落锚（按指定位置或读序插入）；
- * 拖拽锚点微调位置；点击锚点选中（详见 IB-20261229-002）。
+ * 简谱画布：页面图片 + 识别预览框 + 行域虚线框 + 锚点覆盖层。
+ * 编辑模式（store.editMode）：
+ * - none：点锚点选中/拖拽（域内 y 由基准锚点统一）；点行域选中/拖动/四边拉伸
+ * - addAnchor：点行域内落锚（点已有锚点 = 插入其后）；域外提示
+ * - delAnchor：点锚点即删除
+ * - addDomain：点画布新建行域（虚线框）
+ * 缩放：Ctrl/Alt+滚轮。详见 IB-20261229-002/010。
  */
 import { computed, ref, watch } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
-import { META_KIND_NAMES, type JianpuMeta } from '@/domain/jianpu';
+import { colIndexOf, META_KIND_NAMES, type JianpuMeta, type JianpuRowDomain } from '@/domain/jianpu';
 import type { DetectResultLine } from '@/domain/jianpuDetect';
 
 const store = useJianpuStore();
@@ -23,11 +27,28 @@ const pageAnchors = computed(() =>
 const pageMetas = computed(() =>
   store.doc.metas.filter((m) => m.page === store.currentPage),
 );
+const pageDomains = computed(() =>
+  store.doc.domains.filter((d) => d.page === store.currentPage),
+);
 const seqMap = computed(() => {
   const m = new Map<string, number>();
   store.doc.anchors.forEach((a, i) => m.set(a.id, i + 1));
   return m;
 });
+/** 行域 id → 行序（1 起，读序） */
+const rowMap = computed(() => {
+  const m = new Map<string, number>();
+  store.doc.domains.forEach((d, i) => m.set(d.id, i + 1));
+  return m;
+});
+/** 锚点 id → 域内列序（1 起，x 升序）；未入域显示全局序号 */
+function idxLabel(id: string): string {
+  const col = colIndexOf(store.doc, id);
+  if (col === -1) return `#${seqMap.value.get(id) ?? '?'}`;
+  const a = store.doc.anchors.find((e) => e.id === id);
+  const row = a?.domainId ? rowMap.value.get(a.domainId) ?? '?' : '?';
+  return `${row}-${col}`;
+}
 
 function metaStyle(m: JianpuMeta) {
   return {
@@ -35,6 +56,15 @@ function metaStyle(m: JianpuMeta) {
     top: m.y * 100 + '%',
     width: m.w * 100 + '%',
     height: m.h * 100 + '%',
+  };
+}
+
+function domainStyle(d: JianpuRowDomain) {
+  return {
+    left: d.x * 100 + '%',
+    top: d.y * 100 + '%',
+    width: d.w * 100 + '%',
+    height: d.h * 100 + '%',
   };
 }
 
@@ -47,7 +77,16 @@ function selectMeta(e: PointerEvent, id: string) {
   store.selectMeta(id);
 }
 
-let dragId: string | null = null;
+/** 拖拽状态：锚点 or 行域（移动/四边拉伸） */
+type DomainDrag = {
+  id: string;
+  mode: 'move' | 'top' | 'bottom' | 'left' | 'right';
+  startX: number;
+  startY: number;
+  rect: { x: number; y: number; w: number; h: number };
+};
+let anchorDragId: string | null = null;
+let domainDrag: DomainDrag | null = null;
 
 function onWheel(e: WheelEvent) {
   if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
@@ -67,36 +106,108 @@ function stagePos(e: PointerEvent): { x: number; y: number } | null {
 }
 
 function onStageDown(e: PointerEvent) {
-  if (!store.addMode || !page.value) return;
+  if (!page.value || store.editMode === 'none' || store.editMode === 'delAnchor') return;
   const pos = stagePos(e);
   if (!pos) return;
-  store.addAnchorAt(store.currentPage, pos.x, pos.y);
+  if (store.editMode === 'addDomain') store.addDomainAt(store.currentPage, pos.x, pos.y);
+  else if (store.editMode === 'addAnchor') store.addAnchorAt(store.currentPage, pos.x, pos.y);
 }
 
 function onAnchorDown(e: PointerEvent, id: string) {
-  if (store.addMode) return; // 添加模式下事件冒泡到舞台，按点击位置落锚
+  if (store.editMode === 'addAnchor') {
+    // 点已有锚点 = 在其后插入
+    e.stopPropagation();
+    const pos = stagePos(e);
+    store.pendingAfterId = id;
+    if (pos) store.addAnchorAt(store.currentPage, pos.x, pos.y);
+    return;
+  }
+  if (store.editMode === 'delAnchor') {
+    e.stopPropagation();
+    store.deleteAnchor(id);
+    return;
+  }
   e.stopPropagation();
-  dragId = id;
+  anchorDragId = id;
   store.selectAnchor(id);
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp, { once: true });
 }
 
-function onMove(e: PointerEvent) {
-  if (!dragId) return;
+function onDomainDown(e: PointerEvent, d: JianpuRowDomain) {
+  // 新增锚点/新建行域模式：交给舞台统一处理（冒泡）
+  if (store.editMode === 'addAnchor' || store.editMode === 'addDomain') return;
+  e.stopPropagation();
+  store.selectDomain(d.id);
+  if (store.editMode !== 'none') return;
   const pos = stagePos(e);
   if (!pos) return;
-  store.updateAnchor(dragId, { x: pos.x, y: pos.y });
+  domainDrag = {
+    id: d.id,
+    mode: 'move',
+    startX: pos.x,
+    startY: pos.y,
+    rect: { x: d.x, y: d.y, w: d.w, h: d.h },
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp, { once: true });
+}
+
+function onEdgeDown(
+  e: PointerEvent,
+  d: JianpuRowDomain,
+  mode: 'top' | 'bottom' | 'left' | 'right',
+) {
+  e.stopPropagation();
+  store.selectDomain(d.id);
+  const pos = stagePos(e);
+  if (!pos) return;
+  domainDrag = {
+    id: d.id,
+    mode,
+    startX: pos.x,
+    startY: pos.y,
+    rect: { x: d.x, y: d.y, w: d.w, h: d.h },
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp, { once: true });
+}
+
+function onMove(e: PointerEvent) {
+  const pos = stagePos(e);
+  if (!pos) return;
+  if (anchorDragId) {
+    store.updateAnchor(anchorDragId, { x: pos.x, y: pos.y });
+    return;
+  }
+  if (domainDrag) {
+    const dx = pos.x - domainDrag.startX;
+    const dy = pos.y - domainDrag.startY;
+    const r = domainDrag.rect;
+    const p = domainDrag;
+    if (p.mode === 'move') {
+      store.updateDomainRect(p.id, { x: r.x + dx, y: r.y + dy });
+    } else if (p.mode === 'top') {
+      store.updateDomainRect(p.id, { y: r.y + dy, h: r.h - dy });
+    } else if (p.mode === 'bottom') {
+      store.updateDomainRect(p.id, { h: r.h + dy });
+    } else if (p.mode === 'left') {
+      store.updateDomainRect(p.id, { x: r.x + dx, w: r.w - dx });
+    } else {
+      store.updateDomainRect(p.id, { w: r.w + dx });
+    }
+  }
 }
 
 function onUp() {
   window.removeEventListener('pointermove', onMove);
-  // 兜底：识别行锚点拖拽结束后强制该行 y 一致（任何路径改动的 y 都会被归位）
-  if (dragId) {
-    const a = store.doc.anchors.find((e) => e.id === dragId);
-    if (a && a.line >= 0) store.alignLineY(a.page, a.line);
+  if (anchorDragId) {
+    // 兜底：入域锚点拖拽结束后强制域内 y 一致（基准/中位）
+    const a = store.doc.anchors.find((e) => e.id === anchorDragId);
+    if (a?.domainId) store.alignDomainY(a.domainId);
   }
-  dragId = null;
+  anchorDragId = null;
+  domainDrag = null;
 }
 
 function detectStyle(l: DetectResultLine) {
@@ -134,7 +245,6 @@ watch(
     const el = scrollEl.value;
     const st = stageEl.value;
     if (!a || a.page !== store.currentPage || !el || !st) return;
-    // 锚点在滚动内容中的绝对坐标（stage 居中时含 offsetLeft）
     const px = st.offsetLeft + a.x * st.offsetWidth;
     const py = st.offsetTop + a.y * st.offsetHeight;
     const visL = el.scrollLeft;
@@ -172,6 +282,7 @@ defineExpose({ fitZoom });
       v-else
       ref="stageEl"
       class="jp-stage"
+      :class="`mode-${store.editMode}`"
       :style="{ width: stageWidth + 'px', height: stageHeight + 'px' }"
       @pointerdown="onStageDown"
       @wheel="onWheel"
@@ -184,6 +295,34 @@ defineExpose({ fitZoom });
         :class="{ on: store.selectedLines.includes(l.index) }"
         :style="detectStyle(l)"
       ></div>
+
+      <!-- 行域虚线框：可拖动、四边拉伸；域内锚点 y 由基准锚点决定 -->
+      <div
+        v-for="d in pageDomains"
+        :key="d.id"
+        class="jp-domain"
+        :class="{ sel: d.id === store.selectedDomainId }"
+        :style="domainStyle(d)"
+        @pointerdown="onDomainDown($event, d)"
+      >
+        <span class="d-tag">
+          行域 {{ rowMap.get(d.id) }}
+          <button
+            v-if="d.id === store.selectedDomainId"
+            class="d-del"
+            type="button"
+            title="删除行域（含其锚点）"
+            @pointerdown.stop="store.deleteDomain(d.id)"
+          >✕</button>
+        </span>
+        <template v-if="d.id === store.selectedDomainId">
+          <span class="h-edge t" title="拉伸上边" @pointerdown.stop="onEdgeDown($event, d, 'top')"></span>
+          <span class="h-edge b" title="拉伸下边" @pointerdown.stop="onEdgeDown($event, d, 'bottom')"></span>
+          <span class="h-edge l" title="拉伸左边" @pointerdown.stop="onEdgeDown($event, d, 'left')"></span>
+          <span class="h-edge r" title="拉伸右边" @pointerdown.stop="onEdgeDown($event, d, 'right')"></span>
+        </template>
+      </div>
+
       <div
         v-for="m in pageMetas"
         :key="m.id"
@@ -199,9 +338,13 @@ defineExpose({ fitZoom });
           v-for="a in pageAnchors"
           :key="a.id"
           class="jp-anchor"
-          :class="{ sel: a.id === store.selectedAnchorId, manual: a.source === 'manual' }"
+          :class="{
+            sel: a.id === store.selectedAnchorId,
+            manual: a.source === 'manual',
+            base: a.domainId && store.doc.domains.find((d) => d.id === a.domainId)?.baseAnchorId === a.id,
+          }"
           :style="{ left: a.x * 100 + '%', top: a.y * 100 + '%' }"
-          :title="`#${seqMap.get(a.id)} ${a.label || '待补'}`"
+          :title="`位置 ${idxLabel(a.id)} ${a.label || '待补'}`"
           @pointerdown="onAnchorDown($event, a.id)"
         >
           <!-- 锚点图标：纯 SVG 圆环 + 内十字，任意缩放不失真 -->
@@ -211,7 +354,7 @@ defineExpose({ fitZoom });
             <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
           </svg>
           <div class="bubble">
-            <span class="seq">{{ seqMap.get(a.id) }}</span>
+            <span class="seq">{{ idxLabel(a.id) }}</span>
             <span class="lbl">{{ a.label || '?' }}</span>
           </div>
         </div>
@@ -241,6 +384,15 @@ defineExpose({ fitZoom });
   user-select: none;
   touch-action: none;
 }
+.jp-stage.mode-addDomain {
+  cursor: crosshair;
+}
+.jp-stage.mode-addAnchor {
+  cursor: copy;
+}
+.jp-stage.mode-delAnchor {
+  cursor: pointer;
+}
 .jp-img {
   width: 100%;
   height: 100%;
@@ -256,7 +408,88 @@ defineExpose({ fitZoom });
   border-color: rgba(37, 99, 235, 0.9);
   background: rgba(37, 99, 235, 0.08);
 }
-/* ---- 放大镜锚点：画布上只留图标，文字信息在右侧表格（解决堆叠） ---- */
+/* ---- 行域虚线框 ---- */
+.jp-domain {
+  position: absolute;
+  border: 2px dashed rgba(37, 99, 235, 0.45);
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.04);
+  cursor: move;
+}
+.jp-domain.sel {
+  border-style: solid;
+  border-color: rgba(37, 99, 235, 0.85);
+  background: rgba(37, 99, 235, 0.08);
+}
+.jp-stage.mode-addAnchor .jp-domain {
+  cursor: copy;
+}
+.jp-domain .d-tag {
+  position: absolute;
+  left: 0;
+  top: -18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 7px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.85);
+  color: #fff;
+  font-weight: 600;
+  pointer-events: none;
+}
+.jp-domain.sel .d-tag {
+  pointer-events: auto;
+}
+.jp-domain .d-del {
+  border: none;
+  background: transparent;
+  color: #fff;
+  font-size: 10px;
+  line-height: 14px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.jp-domain .d-del:hover {
+  color: #fecaca;
+}
+/* 四边拉伸把手（选中时出现） */
+.jp-domain .h-edge {
+  position: absolute;
+  background: transparent;
+}
+.jp-domain .h-edge.t {
+  left: 8px;
+  right: 8px;
+  top: -5px;
+  height: 10px;
+  cursor: ns-resize;
+}
+.jp-domain .h-edge.b {
+  left: 8px;
+  right: 8px;
+  bottom: -5px;
+  height: 10px;
+  cursor: ns-resize;
+}
+.jp-domain .h-edge.l {
+  top: 8px;
+  bottom: 8px;
+  left: -5px;
+  width: 10px;
+  cursor: ew-resize;
+}
+.jp-domain .h-edge.r {
+  top: 8px;
+  bottom: 8px;
+  right: -5px;
+  width: 10px;
+  cursor: ew-resize;
+}
+/* ---- 放大镜锚点：画布上只留图标，文字信息在右侧网格（解决堆叠） ---- */
 .jp-anchor {
   position: absolute;
   width: 0;
@@ -291,6 +524,11 @@ defineExpose({ fitZoom });
   stroke-width: 2.4;
   stroke-linecap: round;
 }
+/* 基准锚点：内十字加重，提示 y 以它为准 */
+.jp-anchor.base .plus-v,
+.jp-anchor.base .plus-h {
+  stroke-width: 3.2;
+}
 .jp-anchor:hover .mag {
   width: 19px;
   height: 19px;
@@ -305,7 +543,7 @@ defineExpose({ fitZoom });
 .jp-anchor.sel .lens {
   fill: rgba(225, 41, 72, 0.2);
 }
-/* 序号/标签气泡：仅选中或悬停时出现，平时画布只有放大镜图标 */
+/* 序号/标签气泡：仅选中或悬停时出现，平时画布只有图标 */
 .jp-anchor .bubble {
   position: absolute;
   left: 12px;

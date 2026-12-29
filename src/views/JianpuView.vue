@@ -90,11 +90,28 @@ onBeforeUnmount(() => {
       </button>
       <button
         class="btn"
-        :class="{ on: store.addMode }"
+        :class="{ on: store.editMode === 'addAnchor' }"
         type="button"
-        @click="store.setAddMode(!store.addMode)"
+        @click="store.setEditMode(store.editMode === 'addAnchor' ? 'none' : 'addAnchor')"
       >
-        {{ store.addMode ? '点击画布落锚（点此取消）' : '添加锚点' }}
+        {{ store.editMode === 'addAnchor' ? '点击行域内落锚（点此取消）' : '＋锚点' }}
+      </button>
+      <button
+        class="btn danger"
+        :class="{ on: store.editMode === 'delAnchor' }"
+        type="button"
+        @click="store.setEditMode(store.editMode === 'delAnchor' ? 'none' : 'delAnchor')"
+      >
+        {{ store.editMode === 'delAnchor' ? '点击锚点删除（点此取消）' : '－锚点' }}
+      </button>
+      <button
+        class="btn"
+        :class="{ on: store.editMode === 'addDomain' }"
+        type="button"
+        title="行域：谱行区域虚线框，锚点编辑仅在域内生效"
+        @click="store.setEditMode(store.editMode === 'addDomain' ? 'none' : 'addDomain')"
+      >
+        {{ store.editMode === 'addDomain' ? '点击画布新建行域（点此取消）' : '＋行域' }}
       </button>
 
       <span class="sep"></span>
@@ -120,7 +137,7 @@ onBeforeUnmount(() => {
         {{ store.showAnchors ? '隐藏锚点' : '显示锚点' }}
       </button>
 
-      <span class="stats">锚点 {{ store.anchorCount }} · 独立内容 {{ store.metaCount }}</span>
+      <span class="stats">锚点 {{ store.anchorCount }} · 行域 {{ store.domainCount }} · 独立内容 {{ store.metaCount }}</span>
       <button
         class="btn"
         type="button"
