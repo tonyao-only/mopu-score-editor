@@ -1,0 +1,41 @@
+/* 全局主题变量 —— 只加不改现有变量名（总线契约） */
+:root {
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --border: #e2e5ea;
+  --text: #24292f;
+  --text-muted: #6a737d;
+  --hover: #eef1f4;
+  --accent: #2563eb;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181d;
+    --surface: #1f2329;
+    --border: #33383f;
+    --text: #e6e8eb;
+    --text-muted: #9aa0a6;
+    --hover: #2a2f36;
+    --accent: #4c8dff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
