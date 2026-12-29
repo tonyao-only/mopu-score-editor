@@ -11,6 +11,10 @@ const ui = useUiStore();
       ☰
     </button>
     <span class="tb-title">乐谱编辑器</span>
+    <nav class="tb-nav">
+      <RouterLink to="/" class="tb-link">首页</RouterLink>
+      <RouterLink to="/jianpu" class="tb-link">简谱识别</RouterLink>
+    </nav>
     <span class="tb-version">v{{ APP_VERSION }}</span>
   </header>
 </template>
@@ -40,6 +44,26 @@ const ui = useUiStore();
 .tb-title {
   font-weight: 600;
   color: var(--text);
+}
+.tb-nav {
+  display: flex;
+  gap: 4px;
+  margin-left: 8px;
+}
+.tb-link {
+  font-size: 13px;
+  color: var(--text-muted);
+  text-decoration: none;
+  padding: 3px 10px;
+  border-radius: 6px;
+}
+.tb-link:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.tb-link.router-link-active {
+  color: var(--accent);
+  background: var(--hover);
 }
 .tb-version {
   margin-left: auto;

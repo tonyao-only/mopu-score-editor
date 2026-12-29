@@ -1,0 +1,224 @@
+/**
+ * 简谱版面分析（纯函数，Worker 中运行）。
+ *
+ * 算法（已在真实简谱照片上验证，见 IB-20261229-002）：
+ *   1. 全图灰度 + Otsu 二值化（自动适应深色背景/负片）
+ *   2. 水平投影分行（谱行、歌词行、标题行各自成带）
+ *   3. 行内先剔除「连线行」（时值下划线/连音弧会把整行音符连成一片，
+ *      表现为单行墨迹长度远超字高），再用列投影切分出单个音符框
+ *   4. 过小的点状符号（八度点/附点）并入最近音符
+ *
+ * 定位：启发式「提案」——识别结果仅为候选锚点，允许识别不全，
+ * 由用户勾选接受、手动补插与编辑。
+ */
+
+export interface DetectToken {
+  /** 归一化 0..1 符号外接框 */
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface DetectResultLine {
+  index: number;
+  tokens: DetectToken[];
+  /** 行底（归一化）——锚点生成 y = bottom + pad，即音符数字下方 */
+  bottom: number;
+  /** 启发式：疑似谱行（有连线行或音符宽高比偏窄），用于默认勾选 */
+  likelyNote: boolean;
+}
+
+function otsu(hist: Uint32Array, total: number): number {
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0;
+  let wB = 0;
+  let best = 0;
+  let bestVar = -1;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > bestVar) {
+      bestVar = v;
+      best = t;
+    }
+  }
+  return best;
+}
+
+export function detectLines(
+  w: number,
+  h: number,
+  rgba: Uint8ClampedArray,
+): DetectResultLine[] {
+  const n = w * h;
+  const gray = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    gray[i] = ((rgba[j] * 299 + rgba[j + 1] * 587 + rgba[j + 2] * 114) / 1000) | 0;
+  }
+
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hist[gray[i]]++;
+  const thr = otsu(hist, n);
+  let inkCount = 0;
+  for (let i = 0; i < n; i++) if (gray[i] < thr) inkCount++;
+  const darkIsInk = inkCount <= n / 2;
+  const bin = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    bin[i] = (darkIsInk ? gray[i] < thr : gray[i] > thr) ? 1 : 0;
+  }
+
+  // ---- 水平投影分行 ----
+  const rowDensity = new Int32Array(h);
+  for (let y = 0; y < h; y++) {
+    const base = y * w;
+    let c = 0;
+    for (let x = 0; x < w; x++) if (bin[base + x]) c++;
+    rowDensity[y] = c;
+  }
+  let maxDensity = 0;
+  for (let y = 0; y < h; y++) if (rowDensity[y] > maxDensity) maxDensity = rowDensity[y];
+  const rowThr = maxDensity * 0.04;
+
+  interface Band { ys: number; ye: number }
+  const bands: Band[] = [];
+  {
+    let y = 0;
+    while (y < h) {
+      if (rowDensity[y] > rowThr) {
+        const ys = y;
+        while (y < h && rowDensity[y] > rowThr) y++;
+        const ye = y - 1;
+        if (ye - ys + 1 >= 8) bands.push({ ys, ye });
+      } else {
+        y++;
+      }
+    }
+  }
+
+  // ---- 逐行分析 ----
+  const results: DetectResultLine[] = [];
+  for (const band of bands) {
+    const bh = band.ye - band.ys + 1;
+
+    // 每行最大水平连续墨长（用于识别连线行）
+    const maxRun = new Int32Array(bh);
+    for (let yy = band.ys; yy <= band.ye; yy++) {
+      const base = yy * w;
+      let run = 0;
+      let mx = 0;
+      for (let x = 0; x < w; x++) {
+        if (bin[base + x]) {
+          run++;
+          if (run > mx) mx = run;
+        } else {
+          run = 0;
+        }
+      }
+      maxRun[yy - band.ys] = mx;
+    }
+    let hasLine = false;
+    const glyphRows: number[] = [];
+    for (let i = 0; i < bh; i++) {
+      if (maxRun[i] > bh * 2.2) hasLine = true;
+      else glyphRows.push(band.ys + i);
+    }
+    if (!glyphRows.length) continue;
+
+    // 列投影（剔除连线行后）
+    const colDensity = new Int32Array(w);
+    for (const yy of glyphRows) {
+      const base = yy * w;
+      for (let x = 0; x < w; x++) if (bin[base + x]) colDensity[x]++;
+    }
+
+    // 切分 token
+    interface Token { x0: number; y0: number; x1: number; y1: number }
+    const tokens: Token[] = [];
+    {
+      let x = 0;
+      while (x < w) {
+        if (colDensity[x] > 0) {
+          const xs = x;
+          while (x < w && colDensity[x] > 0) x++;
+          const xe = x - 1;
+          let ty0 = -1;
+          let ty1 = -1;
+          for (const yy of glyphRows) {
+            const base = yy * w;
+            for (let xx = xs; xx <= xe; xx++) {
+              if (bin[base + xx]) {
+                if (ty0 === -1) ty0 = yy;
+                ty1 = yy;
+              }
+            }
+          }
+          if (xe - xs + 1 >= 3 && ty0 !== -1) {
+            tokens.push({ x0: xs, y0: ty0, x1: xe, y1: ty1 });
+          }
+        } else {
+          x++;
+        }
+      }
+    }
+    if (!tokens.length) continue;
+
+    // 小点并入最近音符
+    const widths = tokens.map((t) => t.x1 - t.x0 + 1).sort((a, b) => a - b);
+    const medW = widths[widths.length >> 1];
+    const smalls = tokens.filter((t) => t.x1 - t.x0 + 1 < medW * 0.3);
+    const mains = tokens.filter((t) => t.x1 - t.x0 + 1 >= medW * 0.3);
+    for (const s of smalls) {
+      const scx = (s.x0 + s.x1) / 2;
+      let best: Token | null = null;
+      let bestDist = Infinity;
+      for (const m of mains) {
+        const d = Math.abs((m.x0 + m.x1) / 2 - scx);
+        if (d < bestDist) {
+          bestDist = d;
+          best = m;
+        }
+      }
+      if (best && bestDist <= bh * 0.8) {
+        best.x0 = Math.min(best.x0, s.x0);
+        best.y0 = Math.min(best.y0, s.y0);
+        best.x1 = Math.max(best.x1, s.x1);
+        best.y1 = Math.max(best.y1, s.y1);
+      } else {
+        mains.push(s);
+      }
+    }
+    if (!mains.length) continue;
+    mains.sort((a, b) => a.x0 - b.x0);
+
+    let bottom = 0;
+    let aspectSum = 0;
+    for (const m of mains) {
+      if (m.y1 > bottom) bottom = m.y1;
+      aspectSum += (m.x1 - m.x0 + 1) / (m.y1 - m.y0 + 1);
+    }
+    const medianAspect = aspectSum / mains.length;
+    const likelyNote = (hasLine || medianAspect < 0.85) && mains.length >= 6;
+
+    results.push({
+      index: results.length,
+      tokens: mains.map((t) => ({
+        x0: t.x0 / w,
+        y0: t.y0 / h,
+        x1: t.x1 / w,
+        y1: t.y1 / h,
+      })),
+      bottom: bottom / h,
+      likelyNote,
+    });
+  }
+  return results;
+}
