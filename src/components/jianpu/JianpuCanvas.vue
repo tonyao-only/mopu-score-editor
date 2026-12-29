@@ -170,13 +170,12 @@ defineExpose({ fitZoom });
           :title="`#${seqMap.get(a.id)} ${a.label || '待补'}`"
           @pointerdown="onAnchorDown($event, a.id)"
         >
-          <!-- 放大镜锚点：纯 SVG 绘制（圆环 + 内十字 + 倾斜手柄），任意缩放不失真 -->
+          <!-- 锚点图标：纯 SVG 圆环 + 内十字（带微倾角度），任意缩放不失真 -->
           <svg class="mag" viewBox="0 0 24 24" aria-hidden="true">
             <g transform="rotate(-14 12 12)">
-              <circle class="lens" cx="10" cy="10" r="6.5" />
-              <line class="plus-v" x1="10" y1="7" x2="10" y2="13" />
-              <line class="plus-h" x1="7" y1="10" x2="13" y2="10" />
-              <line class="handle" x1="15.2" y1="15.2" x2="20.6" y2="20.6" />
+              <circle class="lens" cx="12" cy="12" r="8.2" />
+              <line class="plus-v" x1="12" y1="8.2" x2="12" y2="15.8" />
+              <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
             </g>
           </svg>
           <div class="bubble">
@@ -243,35 +242,30 @@ defineExpose({ fitZoom });
 }
 .jp-anchor .mag {
   position: absolute;
-  width: 20px;
-  height: 20px;
-  /* 镜片中心大致对准锚点（锚点在数字底部下方），手柄朝右下 */
-  transform: translate(-50%, -58%);
+  width: 16px;
+  height: 16px;
+  /* 图标几何中心精确对准锚点（= 数字中心），圆环套在数字上 */
+  transform: translate(-50%, -50%);
   overflow: visible;
 }
 .jp-anchor .lens {
-  fill: rgba(255, 255, 255, 0.28);
+  fill: rgba(255, 255, 255, 0.22);
   stroke: currentColor;
-  stroke-width: 2.4;
+  stroke-width: 2.6;
 }
 .jp-anchor .plus-v,
 .jp-anchor .plus-h {
   stroke: currentColor;
-  stroke-width: 2.2;
-  stroke-linecap: round;
-}
-.jp-anchor .handle {
-  stroke: currentColor;
-  stroke-width: 3.2;
+  stroke-width: 2.4;
   stroke-linecap: round;
 }
 .jp-anchor:hover .mag {
-  width: 24px;
-  height: 24px;
+  width: 19px;
+  height: 19px;
 }
 .jp-anchor.sel .mag {
-  width: 28px;
-  height: 28px;
+  width: 22px;
+  height: 22px;
 }
 .jp-anchor.sel {
   color: #2563eb;

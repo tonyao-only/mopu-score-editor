@@ -18,8 +18,6 @@ interface Row {
   line: number;
   label: string;
   source: 'auto' | 'manual';
-  x: number;
-  y: number;
 }
 
 interface Group {
@@ -50,8 +48,6 @@ const groups = computed<Group[]>(() => {
       line: a.line,
       label: a.label,
       source: a.source,
-      x: a.x,
-      y: a.y,
     });
   });
   return out;
@@ -92,11 +88,6 @@ function insertAfter(r: Row) {
 
 function remove(r: Row) {
   store.deleteAnchor(r.id);
-}
-
-/** 位置数值（页内百分比，1 位小数）——与画布锚点一一对应 */
-function fmtPos(v: number): string {
-  return (v * 100).toFixed(1);
 }
 
 function selectMeta(id: string) {
@@ -168,58 +159,43 @@ function selectMeta(id: string) {
         ></textarea>
         <button class="mini primary" type="button" @click="applyBatch(g)">按序应用</button>
       </div>
-      <!-- 表格：锚点图标+序号 | 位置 x/y | 识别值 | 操作 -->
-      <table class="tbl">
-        <thead>
-          <tr>
-            <th class="c-ic">锚点</th>
-            <th class="c-pos">位置 x/y%</th>
-            <th class="c-lbl">识别值</th>
-            <th class="c-ops"></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="r in g.rows"
-            :key="r.id"
-            class="trow"
-            :class="{ sel: r.id === store.selectedAnchorId }"
-            @click="selectRow(r)"
-          >
-            <td class="c-ic">
-              <span class="ic" :class="{ manual: r.source === 'manual' }">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <g transform="rotate(-14 12 12)">
-                    <circle class="lens" cx="10" cy="10" r="6.5" />
-                    <line class="plus-v" x1="10" y1="7" x2="10" y2="13" />
-                    <line class="plus-h" x1="7" y1="10" x2="13" y2="10" />
-                    <line class="handle" x1="15.2" y1="15.2" x2="20.6" y2="20.6" />
-                  </g>
-                </svg>
-              </span>
-              <span class="seq">{{ r.seq }}</span>
-            </td>
-            <td class="c-pos mono">{{ fmtPos(r.x) }} / {{ fmtPos(r.y) }}</td>
-            <td class="c-lbl">
-              <input
-                class="label"
-                :value="r.label"
-                :placeholder="r.source === 'auto' ? '待补' : '手动'"
-                @click.stop
-                @input="store.updateAnchor(r.id, { label: ($event.target as HTMLInputElement).value })"
-              />
-            </td>
-            <td class="c-ops">
-              <span class="ops" @click.stop>
-                <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
-                <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
-                <button class="mini" type="button" title="在此锚点之后插入新锚点" @click="insertAfter(r)">⤵</button>
-                <button class="mini danger" type="button" title="删除锚点" @click="remove(r)">✕</button>
-              </span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <!-- 网格：每格 = 锚点图标 + 序号 + 识别值，紧凑不堆叠 -->
+      <div class="agrid">
+        <div
+          v-for="r in g.rows"
+          :key="r.id"
+          class="cell"
+          :class="{ sel: r.id === store.selectedAnchorId }"
+          :title="`序号 ${r.seq} · ${r.source === 'manual' ? '手动' : '自动识别'}`"
+          @click="selectRow(r)"
+        >
+          <div class="cell-top">
+            <span class="ic" :class="{ manual: r.source === 'manual' }">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <g transform="rotate(-14 12 12)">
+                  <circle class="lens" cx="12" cy="12" r="8.2" />
+                  <line class="plus-v" x1="12" y1="8.2" x2="12" y2="15.8" />
+                  <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
+                </g>
+              </svg>
+            </span>
+            <span class="seq">{{ r.seq }}</span>
+          </div>
+          <input
+            class="label"
+            :value="r.label"
+            :placeholder="r.source === 'auto' ? '待补' : '手动'"
+            @click.stop
+            @input="store.updateAnchor(r.id, { label: ($event.target as HTMLInputElement).value })"
+          />
+          <span class="ops" @click.stop>
+            <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
+            <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
+            <button class="mini" type="button" title="在此锚点之后插入新锚点" @click="insertAfter(r)">⤵</button>
+            <button class="mini danger" type="button" title="删除锚点" @click="remove(r)">✕</button>
+          </span>
+        </div>
+      </div>
     </div>
   </aside>
 </template>
@@ -337,25 +313,6 @@ function selectMeta(id: string) {
   border-radius: 8px;
   padding: 0 7px;
 }
-.mini {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 11px;
-  border-radius: 5px;
-  padding: 1px 6px;
-  cursor: pointer;
-}
-.mini:hover {
-  background: var(--hover);
-}
-.mini.primary {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.mini.danger {
-  color: #d9534f;
-}
 .batch {
   padding: 8px 12px;
   display: flex;
@@ -373,119 +330,118 @@ function selectMeta(id: string) {
   background: var(--bg);
   color: var(--text);
 }
-/* ---- 锚点表格 ---- */
-.tbl {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
+/* ---- 锚点网格 ---- */
+.agrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(58px, 1fr));
+  gap: 5px;
+  padding: 8px 10px;
 }
-.tbl th {
-  position: sticky;
-  top: 0;
-  text-align: left;
-  font-weight: 500;
-  font-size: 11px;
-  color: var(--text-muted);
-  padding: 4px 6px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-  white-space: nowrap;
-}
-.trow {
+.cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 2px 3px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
   cursor: pointer;
+  background: var(--bg);
 }
-.trow td {
-  padding: 3px 6px;
-  border-bottom: 1px solid var(--border);
+.cell:hover {
+  border-color: var(--accent);
 }
-.trow:hover {
+.cell.sel {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent);
   background: var(--hover);
 }
-.trow.sel {
-  background: var(--hover);
-  box-shadow: inset 2px 0 0 var(--accent);
+.cell-top {
+  display: flex;
+  align-items: center;
+  gap: 3px;
 }
-.c-ic {
-  white-space: nowrap;
-}
-/* 行内放大镜图标：与画布锚点同款 SVG，保证对应关系直观 */
+/* 格内图标：与画布锚点同款 SVG（圆环+内十字），一一对应 */
 .ic {
   display: inline-flex;
-  vertical-align: middle;
   color: var(--accent);
 }
 .ic.manual {
   color: #d97706;
 }
 .ic svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   overflow: visible;
 }
 .ic .lens {
-  fill: rgba(37, 99, 235, 0.12);
+  fill: rgba(37, 99, 235, 0.1);
   stroke: currentColor;
-  stroke-width: 2.6;
+  stroke-width: 2.8;
 }
 .ic.manual .lens {
-  fill: rgba(217, 119, 6, 0.14);
+  fill: rgba(217, 119, 6, 0.12);
 }
 .ic .plus-v,
 .ic .plus-h {
   stroke: currentColor;
-  stroke-width: 2.4;
+  stroke-width: 2.6;
   stroke-linecap: round;
 }
-.ic .handle {
-  stroke: currentColor;
-  stroke-width: 3.4;
-  stroke-linecap: round;
-}
-.tbl .seq {
-  margin-left: 3px;
-  font-size: 11px;
+.seq {
+  font-size: 10px;
   color: var(--text-muted);
-}
-.c-pos {
-  white-space: nowrap;
   font-variant-numeric: tabular-nums;
-}
-.mono {
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-.c-lbl {
-  width: 100%;
 }
 .label {
   width: 100%;
   min-width: 0;
+  text-align: center;
   font-size: 13px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
-  padding: 2px 6px;
-  border-radius: 5px;
+  padding: 1px 2px;
+  border-radius: 4px;
 }
 .label:focus {
   outline: none;
   border-color: var(--accent);
-  background: var(--bg);
+  background: var(--surface);
 }
-.c-ops {
-  white-space: nowrap;
-  text-align: right;
-}
+/* 操作按钮：悬停浮层覆盖格顶 */
 .ops {
-  display: flex;
-  gap: 3px;
-  opacity: 0;
-  transition: opacity 0.12s;
-  justify-content: flex-end;
+  position: absolute;
+  inset: 0 0 auto 0;
+  display: none;
+  justify-content: center;
+  gap: 2px;
+  padding: 1px 0;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border-radius: 7px 7px 0 0;
 }
-.trow:hover .ops,
-.trow.sel .ops {
-  opacity: 1;
+.cell:hover .ops {
+  display: flex;
+}
+.mini {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10px;
+  border-radius: 4px;
+  padding: 0 4px;
+  cursor: pointer;
+  line-height: 15px;
+}
+.mini:hover {
+  background: var(--hover);
+}
+.mini.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.mini.danger {
+  color: #d9534f;
 }
 </style>

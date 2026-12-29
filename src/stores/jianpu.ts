@@ -248,11 +248,11 @@ export const useJianpuStore = defineStore('jianpu', {
           continue;
         }
         for (const t of line.tokens) {
-          // 只为数字符号落锚：小节线/延时线/孤立小点不生成锚点，
-          // 锚尖贴该符号（含并入的低音点）正下方，而非整行最低点
+          // 只为数字符号落锚：小节线/延时线/孤立小点不生成锚点
+          // 锚点 y = 数字符号垂直中心（图标圆环套在数字上，对齐数字位置）
           if (t.kind !== 'digit') continue;
           const nx = clamp01((t.x0 + t.x1) / 2);
-          const ny = clamp01(t.y1 + 0.01);
+          const ny = clamp01((t.y0 + t.y1) / 2);
           if (nearDup(nx, ny)) {
             skipped++;
             continue;
@@ -277,6 +277,10 @@ export const useJianpuStore = defineStore('jianpu', {
       }
       if (created.length) insertAnchorsReadingOrder(this.doc, created);
       if (createdMetas.length) this.doc.metas.push(...createdMetas);
+      // 同一识别行的锚点 y 一致化（取该行锚点 y 中位数），形成整齐的横向网格
+      for (const li of this.selectedLines) {
+        this.alignLineY(pageIdx, li);
+      }
       this.doc.anchors = [...this.doc.anchors];
       this.doc.metas = [...this.doc.metas];
       const parts: string[] = [];
@@ -397,11 +401,34 @@ export const useJianpuStore = defineStore('jianpu', {
       if (id) this.selectedMetaId = null;
     },
 
+    /** 该（页,识别行）锚点的规范 y：取中位数，抗个别偏移 */
+    lineCanonicalY(page: number, line: number): number | null {
+      if (line < 0) return null;
+      const ys = this.doc.anchors
+        .filter((a) => a.page === page && a.line === line)
+        .map((a) => a.y)
+        .sort((p, q) => p - q);
+      return ys.length ? ys[ys.length >> 1] : null;
+    },
+
+    /** 同行锚点 y 一致性约束：全部对齐到该行中位 y */
+    alignLineY(page: number, line: number) {
+      const cy = this.lineCanonicalY(page, line);
+      if (cy === null) return;
+      for (const a of this.doc.anchors) {
+        if (a.page === page && a.line === line) a.y = cy;
+      }
+    },
+
     updateAnchor(id: string, patch: Partial<Pick<JianpuAnchor, 'label' | 'x' | 'y' | 'line'>>) {
       const a = this.doc.anchors.find((e) => e.id === id);
       if (!a) return;
       if (patch.x !== undefined) a.x = clamp01(patch.x);
-      if (patch.y !== undefined) a.y = clamp01(patch.y);
+      if (patch.y !== undefined) {
+        // 同行一致性：识别行锚点拖拽时 y 锁定到该行规范 y（x 自由微调）
+        const cy = this.lineCanonicalY(a.page, a.line);
+        a.y = cy ?? clamp01(patch.y);
+      }
       if (patch.label !== undefined) a.label = patch.label;
       if (patch.line !== undefined) a.line = patch.line;
     },
@@ -410,7 +437,7 @@ export const useJianpuStore = defineStore('jianpu', {
       const a = this.doc.anchors.find((e) => e.id === id);
       if (!a) return;
       a.x = clamp01(a.x + dx * step);
-      a.y = clamp01(a.y + dy * step);
+      if (a.line < 0) a.y = clamp01(a.y + dy * step);
     },
 
     deleteAnchor(id: string) {
