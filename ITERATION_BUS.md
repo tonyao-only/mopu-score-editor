@@ -38,20 +38,42 @@
 2. 「对外接口」是组装的关键——**你改了别人可能消费的东西，必须写清楚**。
 3. 与他人「计划改动」重叠时，先在表中互相 @，协商边界后再动手。
 
-## 三、装配契约（通用原则）
+## 三、装配契约
 
-> 具体的目录职责、共享文件清单、统一 UI 组件、数据格式约束，在项目骨架提交后补充到此处；骨架提交本身也作为一条总线记录登记。
+> 通用原则 + 骨架实际目录契约（随骨架提交 IB-20261229-001 生效）。
 
+### 3.1 通用原则
 - **共享核心文件受保护**：全局类型、全局状态、数据格式定义等被多模块消费的文件，改名/删除前必须总线登记并全仓搜索引用。
 - **新增优先于修改**：新功能尽量以自包含的新文件实现，通过明确的入参/出参（props/emits、导出函数）接入，不直接改他人组件。
-- **唯一装配点**：页面结构、弹窗、全局入口集中在一个装配文件注册，业务组件内不得自建全局 UI。
+- **唯一装配点**：页面结构、弹窗、全局入口集中在 `src/App.vue` 注册，业务组件内不得自建全局 UI。
 - **数据格式向后兼容**：持久化格式升级必须保证旧数据可打开，格式文档与代码同 PR 更新。
 - **统一基础设施**：弹窗、提示、图标、主题变量等使用项目统一封装，禁止各自引入第三方替代品。
-- **版本规则**：功能合入 dev 时递增版本末位，合入 main 时由维护者统一提升。
+- **版本规则**：功能合入 dev 时递增末位，合入 main 时由维护者统一提升。
+
+### 3.2 目录职责与改动约束
+| 目录/文件 | 职责 | 约束 |
+| --- | --- | --- |
+| `src/domain/types.ts` | 全局类型与 `APP_VERSION` | 共享核心。新增可以；**改名/删除前必须总线登记 + 全仓搜索** |
+| `src/domain/` 其余 | 纯逻辑引擎，禁止 import UI 组件 | 新增模块自包含 |
+| `src/stores/` | pinia 全局状态（现 `ui.ts`） | 新增 state/action 可以；改名/删除现有字段需总线登记 |
+| `src/App.vue` | 唯一装配点：布局壳 + 全局入口 | 所有新弹窗/全局 UI 在此注册 |
+| `src/router/index.ts` | 路由注册 | 新页面在此加路由，勿自建 router 实例 |
+| `src/components/` | 可复用组件，一文件一组件 | 通过 props/emits 通信，不直接改他人组件 |
+| `src/views/` | 路由页面 | 页面级逻辑可内聚，跨页复用提升到 components |
+| `src/styles/main.css` | 全局主题变量 | **只加不改现有变量名**；组件私有样式用 `<style scoped>` |
+| `src/workers/`、`src/engine/`、`src/platform/` | 预留：Worker / 领域引擎 / Web-Tauri 适配 | 首次使用时在总线登记协议与接口 |
+
+### 3.3 技术栈基线
+- Vue 3 + TypeScript（strict）+ Vite 7 + vue-router + pinia；`npm run build` = `vue-tsc -b && vite build`，类型错误即构建失败。
+- 桌面壳规划 Tauri 2（Rust 工具链未就绪，接入前总线登记）。
 
 ## 四、冲突高发区
 
-> 项目骨架提交后在此列出最易撞车的共享文件清单（全局类型、全局状态、装配文件、主题样式、格式文档）。
+1. `src/domain/types.ts` —— 全局类型，几乎所有模块消费。
+2. `src/stores/ui.ts` —— 全局 UI 状态。
+3. `src/App.vue` 与 `src/components/TopBar.vue` —— 所有入口汇合。
+4. `src/styles/main.css` —— 全局主题变量。
+5. `src/router/index.ts` —— 路由注册。
 
 ---
 
@@ -61,4 +83,5 @@
 
 | ID | 日期 | 成员 | 状态 | 任务 | 计划改动 | 对外接口 | 交接 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| IB-20261229-001 | 2026-12-29 | tonyao-only | done | 项目骨架：Vue 3 + Vite + TS + vue-router + pinia 空壳（可构建运行）；Tauri 桌面壳待 Rust 工具链就绪后补 | `package.json` `vite.config.ts` `tsconfig*` `index.html` `src/`（main/App/router/views/stores/domain/styles/components）`.gitignore` `README.md`；总线三/四节填充实际契约 | 新增 `APP_VERSION=0.1.0`（`src/domain/types.ts`）；路由 `/` 与 404；`stores/ui.ts` 面板开合 | 桌面壳、构建产物、依赖说明见 CONTRIBUTING 2.1 |
 | IB-20261228-001 | 2026-12-28 | tonyao-only | done | 新建新人加入与开发指南 CONTRIBUTING.md | `CONTRIBUTING.md` | 无代码接口 | 新成员按指南操作；技术栈依赖确定后补充其 2.1 节 |
