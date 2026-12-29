@@ -558,7 +558,20 @@ export const useJianpuStore = defineStore('jianpu', {
     updateAnchor(id: string, patch: Partial<Pick<JianpuAnchor, 'label' | 'x' | 'y' | 'line'>>) {
       const a = this.doc.anchors.find((e) => e.id === id);
       if (!a) return;
-      if (patch.x !== undefined) a.x = clamp01(patch.x);
+      if (patch.x !== undefined) {
+        let x = clamp01(patch.x);
+        // 行域约束：x 锁在域内（留 0.6% 边距），不允许拖出虚线框
+        const dom = a.domainId
+          ? this.doc.domains.find((d) => d.id === a.domainId)
+          : null;
+        if (dom) {
+          const m = 0.006;
+          const lo = Math.min(dom.x + m, dom.x + dom.w - m);
+          const hi = Math.max(dom.x + m, dom.x + dom.w - m);
+          x = Math.min(Math.max(x, lo), hi);
+        }
+        a.x = x;
+      }
       if (patch.y !== undefined) {
         const dom = a.domainId
           ? this.doc.domains.find((d) => d.id === a.domainId)

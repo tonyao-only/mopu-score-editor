@@ -10,7 +10,7 @@
  */
 import { computed, ref, watch } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
-import { colIndexOf, META_KIND_NAMES, type JianpuMeta, type JianpuRowDomain } from '@/domain/jianpu';
+import { META_KIND_NAMES, type JianpuAnchor, type JianpuMeta, type JianpuRowDomain } from '@/domain/jianpu';
 import type { DetectResultLine } from '@/domain/jianpuDetect';
 
 const store = useJianpuStore();
@@ -30,24 +30,38 @@ const pageMetas = computed(() =>
 const pageDomains = computed(() =>
   store.doc.domains.filter((d) => d.page === store.currentPage),
 );
-const seqMap = computed(() => {
-  const m = new Map<string, number>();
-  store.doc.anchors.forEach((a, i) => m.set(a.id, i + 1));
-  return m;
+/**
+ * 位置标签缓存：全局序号 / 行域行序 / 域内列序。
+ * 一次性计算（O(n log n)），替代渲染时每锚点调 colIndexOf 各排一次序
+ * ——那是行域拖动卡顿的主因（数百锚点 × 每帧重排）。
+ */
+const posMaps = computed(() => {
+  const seq = new Map<string, number>();
+  store.doc.anchors.forEach((a, i) => seq.set(a.id, i + 1));
+  const row = new Map<string, number>();
+  store.doc.domains.forEach((d, i) => row.set(d.id, i + 1));
+  const col = new Map<string, number>();
+  const groups = new Map<string, JianpuAnchor[]>();
+  for (const a of store.doc.anchors) {
+    if (!a.domainId) continue;
+    const l = groups.get(a.domainId);
+    if (l) l.push(a);
+    else groups.set(a.domainId, [a]);
+  }
+  for (const list of groups.values()) {
+    [...list].sort((p, q) => p.x - q.x).forEach((a, i) => col.set(a.id, i + 1));
+  }
+  return { seq, row, col };
 });
-/** 行域 id → 行序（1 起，读序） */
-const rowMap = computed(() => {
-  const m = new Map<string, number>();
-  store.doc.domains.forEach((d, i) => m.set(d.id, i + 1));
-  return m;
-});
-/** 锚点 id → 域内列序（1 起，x 升序）；未入域显示全局序号 */
+
+/** 位置标签：域内显示 R-C（二维索引），未入域显示 #全局序号 */
 function idxLabel(id: string): string {
-  const col = colIndexOf(store.doc, id);
-  if (col === -1) return `#${seqMap.value.get(id) ?? '?'}`;
+  const { seq, row, col } = posMaps.value;
+  const c = col.get(id);
+  if (c === undefined) return `#${seq.get(id) ?? '?'}`;
   const a = store.doc.anchors.find((e) => e.id === id);
-  const row = a?.domainId ? rowMap.value.get(a.domainId) ?? '?' : '?';
-  return `${row}-${col}`;
+  const r = a?.domainId ? row.get(a.domainId) ?? '?' : '?';
+  return `${r}-${c}`;
 }
 
 function metaStyle(m: JianpuMeta) {
@@ -60,11 +74,27 @@ function metaStyle(m: JianpuMeta) {
 }
 
 function domainStyle(d: JianpuRowDomain) {
+  // 拖拽中的行域用本地矩形（避免写 store 引发全量重渲染）
+  const r = d.id === domainDragId && dragRect.value ? dragRect.value : d;
   return {
-    left: d.x * 100 + '%',
-    top: d.y * 100 + '%',
-    width: d.w * 100 + '%',
-    height: d.h * 100 + '%',
+    left: r.x * 100 + '%',
+    top: r.y * 100 + '%',
+    width: r.w * 100 + '%',
+    height: r.h * 100 + '%',
+  };
+}
+
+/** 选中锚点所在的行域（画布上给它弱高亮，提示归属） */
+const selAnchorDomainId = computed(() => {
+  const a = store.doc.anchors.find((e) => e.id === store.selectedAnchorId);
+  return a?.domainId ?? null;
+});
+
+function anchorStyle(a: JianpuAnchor) {
+  const p = a.id === anchorDragId ? dragAnchorPos.value : null;
+  return {
+    left: (p ? p.x : a.x) * 100 + '%',
+    top: (p ? p.y : a.y) * 100 + '%',
   };
 }
 
@@ -85,8 +115,55 @@ type DomainDrag = {
   startY: number;
   rect: { x: number; y: number; w: number; h: number };
 };
+type Rect = { x: number; y: number; w: number; h: number };
 let anchorDragId: string | null = null;
+/** 拖拽中的锚点坐标：本地状态（不写 store），pointerup 时一次性提交——避免每帧全量重渲染 */
+const dragAnchorPos = ref<{ x: number; y: number } | null>(null);
 let domainDrag: DomainDrag | null = null;
+let domainDragId: string | null = null;
+/** 拖拽中的行域矩形：本地状态，pointerup 时提交 */
+const dragRect = ref<Rect | null>(null);
+let lastMoveEvt: PointerEvent | null = null;
+let rafPending = false;
+
+/** 行域矩形约束：不越出页面、最小尺寸（与 store.updateDomainRect 一致） */
+function clampRect(r: Rect): Rect {
+  const x = Math.min(1, Math.max(0, r.x));
+  const y = Math.min(1, Math.max(0, r.y));
+  return {
+    x,
+    y,
+    w: Math.max(0.02, Math.min(r.w, 1 - x)),
+    h: Math.max(0.02, Math.min(r.h, 1 - y)),
+  };
+}
+
+/**
+ * 锚点行域约束：x 锁在域内（留 0.6% 边距），y 锁到基准锚点。
+ * 未入域/无基准锚点自由。
+ */
+function constrainAnchor(
+  a: JianpuAnchor,
+  nx: number,
+  ny: number,
+): { x: number; y: number } {
+  let x = Math.min(1, Math.max(0, nx));
+  let y = Math.min(1, Math.max(0, ny));
+  const dom = a.domainId
+    ? store.doc.domains.find((d) => d.id === a.domainId)
+    : null;
+  if (dom) {
+    const m = 0.006;
+    const lo = Math.min(dom.x + m, dom.x + dom.w - m);
+    const hi = Math.max(dom.x + m, dom.x + dom.w - m);
+    x = Math.min(Math.max(x, lo), hi);
+    if (dom.baseAnchorId && dom.baseAnchorId !== a.id) {
+      const base = store.doc.anchors.find((e) => e.id === dom.baseAnchorId);
+      if (base) y = base.y;
+    }
+  }
+  return { x, y };
+}
 
 function onWheel(e: WheelEvent) {
   if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
@@ -149,6 +226,8 @@ function onDomainDown(e: PointerEvent, d: JianpuRowDomain) {
     startY: pos.y,
     rect: { x: d.x, y: d.y, w: d.w, h: d.h },
   };
+  domainDragId = d.id;
+  dragRect.value = null;
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp, { once: true });
 }
@@ -169,15 +248,31 @@ function onEdgeDown(
     startY: pos.y,
     rect: { x: d.x, y: d.y, w: d.w, h: d.h },
   };
+  domainDragId = d.id;
+  dragRect.value = null;
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp, { once: true });
 }
 
+/** pointermove 只记事件，实际处理按 rAF 对齐帧率（高刷鼠标下每帧最多一次） */
 function onMove(e: PointerEvent) {
+  lastMoveEvt = e;
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(applyMove);
+}
+
+function applyMove() {
+  rafPending = false;
+  const e = lastMoveEvt;
+  if (!e) return;
   const pos = stagePos(e);
   if (!pos) return;
   if (anchorDragId) {
-    store.updateAnchor(anchorDragId, { x: pos.x, y: pos.y });
+    const a = store.doc.anchors.find((el) => el.id === anchorDragId);
+    if (!a) return;
+    // 本地预览：不写 store，拖完提交
+    dragAnchorPos.value = constrainAnchor(a, pos.x, pos.y);
     return;
   }
   if (domainDrag) {
@@ -186,15 +281,15 @@ function onMove(e: PointerEvent) {
     const r = domainDrag.rect;
     const p = domainDrag;
     if (p.mode === 'move') {
-      store.updateDomainRect(p.id, { x: r.x + dx, y: r.y + dy });
+      dragRect.value = clampRect({ x: r.x + dx, y: r.y + dy, w: r.w, h: r.h });
     } else if (p.mode === 'top') {
-      store.updateDomainRect(p.id, { y: r.y + dy, h: r.h - dy });
+      dragRect.value = clampRect({ x: r.x, y: r.y + dy, w: r.w, h: r.h - dy });
     } else if (p.mode === 'bottom') {
-      store.updateDomainRect(p.id, { h: r.h + dy });
+      dragRect.value = clampRect({ x: r.x, y: r.y, w: r.w, h: r.h + dy });
     } else if (p.mode === 'left') {
-      store.updateDomainRect(p.id, { x: r.x + dx, w: r.w - dx });
+      dragRect.value = clampRect({ x: r.x + dx, y: r.y, w: r.w - dx, h: r.h });
     } else {
-      store.updateDomainRect(p.id, { w: r.w + dx });
+      dragRect.value = clampRect({ x: r.x, y: r.y, w: r.w + dx, h: r.h });
     }
   }
 }
@@ -202,12 +297,20 @@ function onMove(e: PointerEvent) {
 function onUp() {
   window.removeEventListener('pointermove', onMove);
   if (anchorDragId) {
-    // 兜底：入域锚点拖拽结束后强制域内 y 一致（基准/中位）
-    const a = store.doc.anchors.find((e) => e.id === anchorDragId);
+    // 一次性提交拖拽结果（store 侧再做一遍约束兜底），随后强制域内 y 一致
+    const id = anchorDragId;
+    if (dragAnchorPos.value) store.updateAnchor(id, dragAnchorPos.value);
+    const a = store.doc.anchors.find((el) => el.id === id);
     if (a?.domainId) store.alignDomainY(a.domainId);
   }
   anchorDragId = null;
+  dragAnchorPos.value = null;
+  if (domainDrag && dragRect.value) {
+    store.updateDomainRect(domainDrag.id, dragRect.value);
+  }
   domainDrag = null;
+  domainDragId = null;
+  dragRect.value = null;
 }
 
 function detectStyle(l: DetectResultLine) {
@@ -296,17 +399,20 @@ defineExpose({ fitZoom });
         :style="detectStyle(l)"
       ></div>
 
-      <!-- 行域虚线框：可拖动、四边拉伸；域内锚点 y 由基准锚点决定 -->
+      <!-- 行域虚线框：可拖动、四边拉伸；选中玫瑰红高亮；包含选中锚点时弱高亮提示归属 -->
       <div
         v-for="d in pageDomains"
         :key="d.id"
         class="jp-domain"
-        :class="{ sel: d.id === store.selectedDomainId }"
+        :class="{
+          sel: d.id === store.selectedDomainId,
+          hint: d.id === selAnchorDomainId && d.id !== store.selectedDomainId,
+        }"
         :style="domainStyle(d)"
         @pointerdown="onDomainDown($event, d)"
       >
         <span class="d-tag">
-          行域 {{ rowMap.get(d.id) }}
+          行域 {{ posMaps.row.get(d.id) }}
           <button
             v-if="d.id === store.selectedDomainId"
             class="d-del"
@@ -343,7 +449,7 @@ defineExpose({ fitZoom });
             manual: a.source === 'manual',
             base: a.domainId && store.doc.domains.find((d) => d.id === a.domainId)?.baseAnchorId === a.id,
           }"
-          :style="{ left: a.x * 100 + '%', top: a.y * 100 + '%' }"
+          :style="anchorStyle(a)"
           :title="`位置 ${idxLabel(a.id)} ${a.label || '待补'}`"
           @pointerdown="onAnchorDown($event, a.id)"
         >
@@ -416,10 +522,19 @@ defineExpose({ fitZoom });
   background: rgba(37, 99, 235, 0.04);
   cursor: move;
 }
+/* 包含选中锚点：归属提示（弱高亮，蓝实线） */
+.jp-domain.hint {
+  border-style: solid;
+  border-color: rgba(37, 99, 235, 0.8);
+  background: rgba(37, 99, 235, 0.07);
+}
+/* 选中行域：玫瑰红实线 + 明显填充 + 光晕（清晰选中标识） */
 .jp-domain.sel {
   border-style: solid;
-  border-color: rgba(37, 99, 235, 0.85);
-  background: rgba(37, 99, 235, 0.08);
+  border-color: #e11d48;
+  background: rgba(225, 41, 72, 0.1);
+  box-shadow: 0 0 0 3px rgba(225, 41, 72, 0.22);
+  z-index: 2;
 }
 .jp-stage.mode-addAnchor .jp-domain {
   cursor: copy;
@@ -442,6 +557,7 @@ defineExpose({ fitZoom });
   pointer-events: none;
 }
 .jp-domain.sel .d-tag {
+  background: #e11d48;
   pointer-events: auto;
 }
 .jp-domain .d-del {
@@ -456,10 +572,14 @@ defineExpose({ fitZoom });
 .jp-domain .d-del:hover {
   color: #fecaca;
 }
-/* 四边拉伸把手（选中时出现） */
+/* 四边拉伸把手（选中时出现）：可见的玫瑰红条，明确可拉伸 */
 .jp-domain .h-edge {
   position: absolute;
   background: transparent;
+}
+.jp-domain.sel .h-edge {
+  background: rgba(225, 41, 72, 0.4);
+  border-radius: 3px;
 }
 .jp-domain .h-edge.t {
   left: 8px;
