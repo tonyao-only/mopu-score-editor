@@ -219,13 +219,16 @@ export const useJianpuStore = defineStore('jianpu', {
           continue;
         }
         for (const t of line.tokens) {
+          // 只为数字符号落锚：小节线/延时线/孤立小点不生成锚点，
+          // 锚尖贴该符号（含并入的低音点）正下方，而非整行最低点
+          if (t.kind !== 'digit') continue;
           created.push(
             makeAnchor({
               page: pageIdx,
               line: li,
               label: '',
               x: clamp01((t.x0 + t.x1) / 2),
-              y: clamp01(line.bottom + 0.012),
+              y: clamp01(t.y1 + 0.01),
               source: 'auto',
             }),
           );
