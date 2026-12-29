@@ -218,13 +218,7 @@ function selectMeta(id: string) {
             </span>
             <span class="seq">{{ r.seq }}</span>
           </div>
-          <input
-            class="label"
-            :value="r.label"
-            :placeholder="r.source === 'auto' ? '待补' : '手动'"
-            @click.stop
-            @input="store.updateAnchor(r.id, { label: ($event.target as HTMLInputElement).value })"
-          />
+          <span class="label" :class="{ empty: !r.label }">{{ r.label || (r.source === 'auto' ? '待补' : '手动') }}</span>
           <span class="ops" @click.stop>
             <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
             <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
@@ -446,19 +440,17 @@ function selectMeta(id: string) {
 }
 .label {
   width: 100%;
-  min-width: 0;
   text-align: center;
   font-size: 13px;
-  border: 1px solid transparent;
-  background: transparent;
   color: var(--text);
-  padding: 1px 2px;
-  border-radius: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 18px;
 }
-.label:focus {
-  outline: none;
-  border-color: var(--accent);
-  background: var(--surface);
+.label.empty {
+  color: var(--text-muted);
+  font-size: 11px;
 }
 /* 操作按钮：悬停浮层覆盖格顶 */
 .ops {
