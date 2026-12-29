@@ -3,13 +3,50 @@
  * 锚点列表编辑器：按序展示（序号 = 规范序列位次），支持改标签、
  * 序列前移/后移、指定其后插入、删除；分组支持行文本批量赋值。
  */
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
 import { META_KIND_NAMES, type MetaKind } from '@/domain/jianpu';
 
 const store = useJianpuStore();
 
 const META_KINDS = Object.keys(META_KIND_NAMES) as MetaKind[];
+
+/** 画布 → 序列联动：选中锚点变化时滚动到对应网格 */
+watch(
+  () => store.selectedAnchorId,
+  (id) => {
+    if (!id) return;
+    nextTick(() => {
+      document
+        .getElementById(`al-cell-${id}`)
+        ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+  },
+);
+
+/** 面板宽度拖拽（记忆到 localStorage） */
+const LS_WIDTH_KEY = 'score-editor:al-width';
+const panelWidth = ref(
+  Math.min(560, Math.max(220, Number(localStorage.getItem(LS_WIDTH_KEY)) || 300)),
+);
+
+function onResizeDown(e: PointerEvent) {
+  e.preventDefault();
+  const startX = e.clientX;
+  const startW = panelWidth.value;
+  const move = (ev: PointerEvent) => {
+    panelWidth.value = Math.min(560, Math.max(220, startW + (startX - ev.clientX)));
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    try {
+      localStorage.setItem(LS_WIDTH_KEY, String(panelWidth.value));
+    } catch { /* 忽略 */ }
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+}
 
 interface Row {
   id: string;
@@ -99,7 +136,8 @@ function selectMeta(id: string) {
 </script>
 
 <template>
-  <aside class="anchor-list">
+  <aside class="anchor-list" :style="{ width: panelWidth + 'px' }">
+    <div class="resizer" title="拖拽调整面板宽度" @pointerdown="onResizeDown"></div>
     <div class="al-head">
       锚点序列（共 {{ store.anchorCount }}）
       <span v-if="store.pendingAfterId" class="pending-tip">指定插入模式</span>
@@ -163,6 +201,7 @@ function selectMeta(id: string) {
       <div class="agrid">
         <div
           v-for="r in g.rows"
+          :id="`al-cell-${r.id}`"
           :key="r.id"
           class="cell"
           :class="{ sel: r.id === store.selectedAnchorId }"
@@ -172,11 +211,9 @@ function selectMeta(id: string) {
           <div class="cell-top">
             <span class="ic" :class="{ manual: r.source === 'manual' }">
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                <g transform="rotate(-14 12 12)">
-                  <circle class="lens" cx="12" cy="12" r="8.2" />
-                  <line class="plus-v" x1="12" y1="8.2" x2="12" y2="15.8" />
-                  <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
-                </g>
+                <circle class="lens" cx="12" cy="12" r="8.2" />
+                <line class="plus-v" x1="12" y1="8.2" x2="12" y2="15.8" />
+                <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
               </svg>
             </span>
             <span class="seq">{{ r.seq }}</span>
@@ -202,13 +239,26 @@ function selectMeta(id: string) {
 
 <style scoped>
 .anchor-list {
-  width: 300px;
   flex-shrink: 0;
   border-left: 1px solid var(--border);
   background: var(--surface);
   overflow: auto;
   display: flex;
   flex-direction: column;
+  position: relative;
+}
+/* 左缘拉伸手柄：拖拽调整面板宽度 */
+.resizer {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 5;
+}
+.resizer:hover {
+  background: rgba(37, 99, 235, 0.25);
 }
 .al-head {
   position: sticky;
@@ -353,8 +403,8 @@ function selectMeta(id: string) {
   border-color: var(--accent);
 }
 .cell.sel {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1.5px var(--accent);
+  border-color: #e11d48; /* 玫瑰红：与画布选中锚点一致 */
+  box-shadow: 0 0 0 1.5px #e11d48;
   background: var(--hover);
 }
 .cell-top {

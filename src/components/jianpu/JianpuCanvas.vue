@@ -4,7 +4,7 @@
  * 交互：Ctrl/Alt+滚轮缩放；添加模式下点击画布落锚（按指定位置或读序插入）；
  * 拖拽锚点微调位置；点击锚点选中（详见 IB-20261229-002）。
  */
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
 import { META_KIND_NAMES, type JianpuMeta } from '@/domain/jianpu';
 import type { DetectResultLine } from '@/domain/jianpuDetect';
@@ -125,6 +125,35 @@ function fitZoom() {
   store.setZoom((el.clientWidth - 28) / p.width);
 }
 
+/** 序列 → 画布联动：选中锚点变化时，把画布滚动到该锚点可见位置 */
+watch(
+  () => store.selectedAnchorId,
+  (id) => {
+    if (!id) return;
+    const a = store.doc.anchors.find((e) => e.id === id);
+    const el = scrollEl.value;
+    const st = stageEl.value;
+    if (!a || a.page !== store.currentPage || !el || !st) return;
+    // 锚点在滚动内容中的绝对坐标（stage 居中时含 offsetLeft）
+    const px = st.offsetLeft + a.x * st.offsetWidth;
+    const py = st.offsetTop + a.y * st.offsetHeight;
+    const visL = el.scrollLeft;
+    const visT = el.scrollTop;
+    const out =
+      px < visL + 48 ||
+      px > visL + el.clientWidth - 48 ||
+      py < visT + 48 ||
+      py > visT + el.clientHeight - 48;
+    if (out) {
+      el.scrollTo({
+        left: Math.max(0, px - el.clientWidth / 2),
+        top: Math.max(0, py - el.clientHeight / 2),
+        behavior: 'smooth',
+      });
+    }
+  },
+);
+
 defineExpose({ fitZoom });
 </script>
 
@@ -175,13 +204,11 @@ defineExpose({ fitZoom });
           :title="`#${seqMap.get(a.id)} ${a.label || '待补'}`"
           @pointerdown="onAnchorDown($event, a.id)"
         >
-          <!-- 锚点图标：纯 SVG 圆环 + 内十字（带微倾角度），任意缩放不失真 -->
+          <!-- 锚点图标：纯 SVG 圆环 + 内十字，任意缩放不失真 -->
           <svg class="mag" viewBox="0 0 24 24" aria-hidden="true">
-            <g transform="rotate(-14 12 12)">
-              <circle class="lens" cx="12" cy="12" r="8.2" />
-              <line class="plus-v" x1="12" y1="8.2" x2="12" y2="15.8" />
-              <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
-            </g>
+            <circle class="lens" cx="12" cy="12" r="8.2" />
+            <line class="plus-v" x1="12" y1="8.2" x2="12" y2="15.8" />
+            <line class="plus-h" x1="8.2" y1="12" x2="15.8" y2="12" />
           </svg>
           <div class="bubble">
             <span class="seq">{{ seqMap.get(a.id) }}</span>
@@ -273,10 +300,10 @@ defineExpose({ fitZoom });
   height: 22px;
 }
 .jp-anchor.sel {
-  color: #2563eb;
+  color: #e11d48; /* 玫瑰红：选中锚点 */
 }
 .jp-anchor.sel .lens {
-  fill: rgba(37, 99, 235, 0.18);
+  fill: rgba(225, 41, 72, 0.2);
 }
 /* 序号/标签气泡：仅选中或悬停时出现，平时画布只有放大镜图标 */
 .jp-anchor .bubble {
@@ -300,6 +327,9 @@ defineExpose({ fitZoom });
 }
 .jp-anchor.manual .bubble {
   background: #d97706;
+}
+.jp-anchor.sel .bubble {
+  background: #e11d48;
 }
 .jp-anchor:hover .bubble,
 .jp-anchor.sel .bubble {
