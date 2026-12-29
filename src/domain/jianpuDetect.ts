@@ -18,36 +18,13 @@
  * 由用户勾选接受、手动补插与编辑。
  */
 
-import { ocrDigitAt } from './jianpuOcr';
+import { digitRules, type RecognizeRules } from './recognition';
+import type { DetectLineKind, DetectResultLine, DetectToken, TokenKind } from './recognition';
 
-/** 符号类型：digit=音符数字；dot=八度点/附点；bar=小节线；dash=延时线「-」 */
-export type TokenKind = 'digit' | 'dot' | 'bar' | 'dash';
-
-export interface DetectToken {
-  /** 归一化 0..1 符号外接框（相对整页，已并入其低音点/附点） */
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-  /** 符号类型——锚点只生成在 digit 上 */
-  kind: TokenKind;
-  /** OCR 结构分类结果（digit 符号：1-7 或 0；无法判定为 undefined） */
-  label?: string;
-}
-
-/** 行类型：note=谱行；meta=调号/拍号/速度等独立内容块；text=歌词/标题等文本行 */
-export type DetectLineKind = 'note' | 'meta' | 'text';
-
-export interface DetectResultLine {
-  index: number;
-  tokens: DetectToken[];
-  /** 行底（归一化） */
-  bottom: number;
-  /** 启发式：疑似谱行，用于默认勾选 */
-  likelyNote: boolean;
-  /** 行内容类型（接受勾选时决定生成音符锚点还是独立内容条目） */
-  kind: DetectLineKind;
-}
+// 共享类型已下沉到识别规则层（src/domain/recognition，IB-20261229-029），
+// 原地再导出保持既有 import 路径兼容
+export type { DetectLineKind, DetectResultLine, TokenKind };
+export type { DetectToken } from './recognition';
 
 function otsu(hist: Uint32Array, total: number): number {
   let sum = 0;
@@ -148,6 +125,7 @@ function emitBand(
   allowMeta: boolean,
   results: DetectResultLine[],
   rejected: RejectedRun[],
+  rules: RecognizeRules,
 ): boolean {
   const rw = xe - xs + 1;
   if (!glyphRows.length) return false;
@@ -219,21 +197,20 @@ function emitBand(
   if (!mains.length) return false;
   mains.sort((a, b) => a.x0 - b.x0);
 
-  // 符号分类：数字 / 小点 / 小节线 / 延时线（宽度、高度与行内中位数对比）
+  // 符号分类与结构识别委托给识别规则层（IB-20261229-029）：
+  // 管线只提供几何与统计量，语义判定（数字/小点/小节线/延时线）由规则集给出
   const heights = mains.map((t) => t.y1 - t.y0 + 1).sort((a, b) => a - b);
   const medH = heights[heights.length >> 1];
-  const kinds: TokenKind[] = mains.map((m) => {
-    const wd = m.x1 - m.x0 + 1;
-    const ht = m.y1 - m.y0 + 1;
-    if (wd < medW * 0.45 && ht < medH * 0.5) return 'dot';
-    if (wd <= medW * 0.3 && ht >= medH * 0.85) return 'bar';
-    if (ht < medH * 0.5 && wd >= medW * 0.7) return 'dash';
-    return 'digit';
-  });
+  const kinds: TokenKind[] = mains.map((m) =>
+    rules.classifyToken(
+      { width: m.x1 - m.x0 + 1, height: m.y1 - m.y0 + 1 },
+      { medW, medH, bandHeight: bh },
+    ),
+  );
 
-  // 数字符号结构化 OCR：剥离高低音点后分类，自动填音符标签
+  // 结构识别（规则集可选实现）：自动填标签
   const labels: string[] = mains.map((m, i) =>
-    kinds[i] === 'digit' ? ocrDigitAt(bin, w, m.x0, m.y0, m.x1, m.y1) : '',
+    rules.labelToken?.({ bin, w, x0: m.x0, y0: m.y0, x1: m.x1, y1: m.y1, kind: kinds[i] }) ?? '',
   );
 
   let bottom = 0;
@@ -246,8 +223,6 @@ function emitBand(
   const medianAspect = aspects[aspects.length >> 1];
   const digitCount = kinds.filter((k) => k === 'digit').length;
 
-  // 谱行判定：有连线行 / 下方紧邻下划线带（印刷谱下划线与数字间有细缝，
-  // 会单独成带被拒收）/ 宽高比中位数偏窄，且数字符号 ≥ 6
   const bottomPx = bottom;
   const underlineBelow = rejected.some(
     (r) =>
@@ -255,30 +230,31 @@ function emitBand(
       r.ys > bottomPx &&
       r.ys - bottomPx <= Math.max(bh, 10),
   );
-  const likelyNote = (hasLine || underlineBelow || medianAspect < 0.85) && digitCount >= 6;
-
-  // 独立内容（调号/拍号/速度块，如「1 = A  4/4  ♩ = 88」）启发式：
-  // 非谱行、符号不多、栏内横向跨度小，且位于页面上部或含宽扁符号（"="、分数线）
-  let kind: DetectLineKind = 'text';
-  if (likelyNote) {
-    kind = 'note';
-  } else if (allowMeta) {
-    let xMin = 1;
-    let xMax = 0;
-    for (const m of mains) {
-      const nx0 = (m.x0 - xs) / rw;
-      const nx1 = (m.x1 - xs) / rw;
-      if (nx0 < xMin) xMin = nx0;
-      if (nx1 > xMax) xMax = nx1;
-    }
-    const rowCenter = (bandYs + bandYe) / 2 / h;
-    const hasWideFlat = mains.some(
-      (m) => (m.x1 - m.x0 + 1) / (m.y1 - m.y0 + 1) > 1.8 && m.x1 - m.x0 + 1 > medW,
-    );
-    if (mains.length <= 12 && xMax - xMin < 0.6 && (rowCenter < 0.3 || hasWideFlat)) {
-      kind = 'meta';
-    }
+  let xMin = 1;
+  let xMax = 0;
+  for (const m of mains) {
+    const nx0 = (m.x0 - xs) / rw;
+    const nx1 = (m.x1 - xs) / rw;
+    if (nx0 < xMin) xMin = nx0;
+    if (nx1 > xMax) xMax = nx1;
   }
+  const rowCenter = (bandYs + bandYe) / 2 / h;
+  const hasWideFlat = mains.some(
+    (m) => (m.x1 - m.x0 + 1) / (m.y1 - m.y0 + 1) > 1.8 && m.x1 - m.x0 + 1 > medW,
+  );
+  const stats = {
+    tokenCount: mains.length,
+    digitCount,
+    medianAspect,
+    hasLine,
+    underlineBelow,
+    hSpan: xMax - xMin,
+    rowCenter,
+    hasWideFlat,
+    allowMeta,
+  };
+  const likelyNote = rules.isLikelyNote(stats);
+  const kind: DetectLineKind = rules.classifyLine({ ...stats, likelyNote });
 
   results.push({
     index: results.length,
@@ -306,6 +282,7 @@ function analyzeRegion(
   xe: number,
   results: DetectResultLine[],
   rejected: RejectedRun[],
+  rules: RecognizeRules,
 ): void {
   // ---- 水平投影分行（区域内）----
   const rowDensity = new Int32Array(h);
@@ -369,7 +346,7 @@ function analyzeRegion(
       }
       const allRows: number[] = [];
       for (let yy = band.ys; yy <= band.ye; yy++) allRows.push(yy);
-      if (!emitBand(bin, w, h, xs, xe, allRows, band.ys, band.ye, false, false, results, rejected)) {
+      if (!emitBand(bin, w, h, xs, xe, allRows, band.ys, band.ye, false, false, results, rejected, rules)) {
         rejected.push({ ys: band.ys, ye: band.ye, hasLong: false });
       }
       continue;
@@ -385,7 +362,7 @@ function analyzeRegion(
       rejected.push({ ys: band.ys, ye: band.ye, hasLong: true });
       continue;
     }
-    if (!emitBand(bin, w, h, xs, xe, glyphRows, band.ys, band.ye, hasLine, true, results, rejected)) {
+    if (!emitBand(bin, w, h, xs, xe, glyphRows, band.ys, band.ye, hasLine, true, results, rejected, rules)) {
       rejected.push({ ys: band.ys, ye: band.ye, hasLong: hasLine });
     }
   }
@@ -395,6 +372,7 @@ export function detectLines(
   w: number,
   h: number,
   rgba: Uint8ClampedArray,
+  rules: RecognizeRules = digitRules,
 ): DetectResultLine[] {
   const n = w * h;
   const gray = new Uint8Array(n);
@@ -418,7 +396,7 @@ export function detectLines(
   const results: DetectResultLine[] = [];
   const rejected: RejectedRun[] = [];
   const regions = splitColumns(bin, w, h);
-  for (const r of regions) analyzeRegion(bin, w, h, r.xs, r.xe, results, rejected);
+  for (const r of regions) analyzeRegion(bin, w, h, r.xs, r.xe, results, rejected, rules);
 
   // ---- 小点行归并（后处理）----
   // 八度点/附点若因行间空隙被切成独立行（印刷谱高低音点与数字间常有细缝），

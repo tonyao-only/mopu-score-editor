@@ -18,3 +18,4 @@ Thumbs.db
 
 # desktop build (Tauri 后续接入时启用)
 # src-tauri/target/
+tmp/

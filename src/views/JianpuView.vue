@@ -7,6 +7,8 @@ import { useJianpuStore } from '@/stores/jianpu';
 import type { DetectLineKind } from '@/domain/jianpuDetect';
 import JianpuCanvas from '@/components/jianpu/JianpuCanvas.vue';
 import AnchorList from '@/components/jianpu/AnchorList.vue';
+import DraftPanel from '@/components/jianpu/DraftPanel.vue';
+import EditCards from '@/components/jianpu/EditCards.vue';
 
 const KIND_NAMES: Record<DetectLineKind, string> = {
   note: '谱行',
@@ -21,6 +23,8 @@ function kindLabel(k: DetectLineKind): string {
 const store = useJianpuStore();
 const fileInput = ref<HTMLInputElement | null>(null);
 const canvasRef = ref<InstanceType<typeof JianpuCanvas> | null>(null);
+/** 简谱草稿面板开合 */
+const showDraft = ref(false);
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
 function onFiles(e: Event) {
@@ -48,7 +52,13 @@ function onKey(e: KeyboardEvent) {
   const d = dirs[e.key];
   if (d) {
     e.preventDefault();
-    store.nudgeAnchor(id, d[0], d[1], e.shiftKey ? 0.01 : 0.002);
+    if (store.groupEditActive) {
+      // 选中锚点所在分组处于编辑态：方向键做选中切换（水平=序列前后，垂直=跨行域级联，不跨页）
+      const vertical = d[1] !== 0;
+      store.selectAnchorStep(vertical ? (d[1] as -1 | 1) : (d[0] as -1 | 1), vertical);
+    } else {
+      store.nudgeAnchor(id, d[0], d[1], e.shiftKey ? 0.01 : 0.002);
+    }
   }
 }
 
@@ -80,38 +90,8 @@ onBeforeUnmount(() => {
         @change="onFiles"
       />
       <button class="btn" type="button" @click="fileInput?.click()">导入图片</button>
-      <button
-        class="btn"
-        type="button"
-        :disabled="!store.page?.dataUrl || store.detecting"
-        @click="store.detectCurrentPage()"
-      >
+      <button class="btn" type="button" :disabled="!store.page?.dataUrl || store.detecting" @click="store.detectCurrentPage()">
         {{ store.detecting ? '识别中…' : '自动识别本页' }}
-      </button>
-      <button
-        class="btn"
-        :class="{ on: store.editMode === 'addAnchor' }"
-        type="button"
-        @click="store.setEditMode(store.editMode === 'addAnchor' ? 'none' : 'addAnchor')"
-      >
-        {{ store.editMode === 'addAnchor' ? '点击行域内落锚（点此取消）' : '＋锚点' }}
-      </button>
-      <button
-        class="btn danger"
-        :class="{ on: store.editMode === 'delAnchor' }"
-        type="button"
-        @click="store.setEditMode(store.editMode === 'delAnchor' ? 'none' : 'delAnchor')"
-      >
-        {{ store.editMode === 'delAnchor' ? '点击锚点删除（点此取消）' : '－锚点' }}
-      </button>
-      <button
-        class="btn"
-        :class="{ on: store.editMode === 'addDomain' }"
-        type="button"
-        title="行域：谱行区域虚线框，锚点编辑仅在域内生效"
-        @click="store.setEditMode(store.editMode === 'addDomain' ? 'none' : 'addDomain')"
-      >
-        {{ store.editMode === 'addDomain' ? '点击画布新建行域（点此取消）' : '＋行域' }}
       </button>
 
       <span class="sep"></span>
@@ -135,6 +115,16 @@ onBeforeUnmount(() => {
         @click="store.showAnchors = !store.showAnchors"
       >
         {{ store.showAnchors ? '隐藏锚点' : '显示锚点' }}
+      </button>
+
+      <button
+        class="btn"
+        :class="{ on: showDraft }"
+        type="button"
+        title="按锚点序列生成 DSL 风格简谱草稿（可复制）"
+        @click="showDraft = !showDraft"
+      >
+        {{ showDraft ? '收起草稿' : '简谱草稿' }}
       </button>
 
       <span class="stats">锚点 {{ store.anchorCount }} · 行域 {{ store.domainCount }} · 独立内容 {{ store.metaCount }}</span>
@@ -185,6 +175,10 @@ onBeforeUnmount(() => {
       </button>
       <button class="btn" type="button" @click="store.clearDetection()">忽略本次识别</button>
     </div>
+
+    <EditCards />
+
+    <DraftPanel v-if="showDraft" />
 
     <div class="workspace">
       <JianpuCanvas ref="canvasRef" />

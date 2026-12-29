@@ -4,7 +4,7 @@
  * 每格 = 锚点图标 + 位置索引 + 识别值（只读）；操作：移序/指定插入/设基准/删除。
  * 画布↔序列双向联动：选中即互跳定位（详见 IB-20261229-010）。
  */
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
 import { colIndexOf, META_KIND_NAMES, type MetaKind } from '@/domain/jianpu';
 
@@ -105,8 +105,14 @@ const batchText = ref('');
 
 function selectRow(r: Row) {
   if (r.page !== store.currentPage) store.gotoPage(r.page);
+  store.setMode('anchor'); // 点选锚点自动进入锚点模式（互斥）
   store.selectAnchor(r.id);
-  store.setEditMode('none');
+}
+
+/** 左键：选中（双向级联定位画布）；所在分组编辑开关开启时进入行内改值 */
+function onCellClick(r: Row) {
+  selectRow(r);
+  if (store.isGroupEditing(store.groupKeyOf(r.id))) startEdit(r);
 }
 
 function toggleBatch(key: string) {
@@ -140,8 +146,102 @@ function setBase(r: Row) {
 function selectDomain(id: string) {
   const d = store.doc.domains.find((e) => e.id === id);
   if (d && d.page !== store.currentPage) store.gotoPage(d.page);
+  store.setMode('domain'); // 点选行域自动进入域模式（互斥）
   store.selectDomain(id);
-  store.setEditMode('none');
+  // 级联：行域 → 锚点分组定位
+  nextTick(() =>
+    document
+      .getElementById(`al-group-${id}`)
+      ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }),
+  );
+}
+
+/** 级联：锚点分组 → 行域管理对应行（选中并定位） */
+function jumpGroupToDomain(g: Group) {
+  if (!g.domainId) return;
+  selectDomain(g.domainId);
+  nextTick(() =>
+    document
+      .getElementById(`al-domain-${g.domainId}`)
+      ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }),
+  );
+}
+
+// ---- 网格编辑：开关开启后点击单元直接修改识别值 ----
+const editingId = ref<string | null>(null);
+const editText = ref('');
+const editingInput = ref<HTMLInputElement | null>(null);
+
+function startEdit(r: Row) {
+  editingId.value = r.id;
+  editText.value = r.label;
+  nextTick(() => editingInput.value?.focus());
+}
+
+function commitEdit() {
+  const id = editingId.value;
+  editingId.value = null;
+  if (!id) return;
+  const cur = store.doc.anchors.find((a) => a.id === id);
+  if (cur && cur.label !== editText.value) {
+    store.updateAnchor(id, { label: editText.value });
+  }
+}
+
+function cancelEdit() {
+  editingId.value = null;
+}
+
+function onEditKey(e: KeyboardEvent) {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitEdit();
+  } else if (e.key === 'Escape') {
+    cancelEdit();
+  }
+}
+
+// ---- 右键选项框：基准/插入/移序/删除（左键只做选中） ----
+interface MenuState {
+  x: number;
+  y: number;
+  row: Row;
+}
+const menu = ref<MenuState | null>(null);
+
+function openMenu(r: Row, e: MouseEvent) {
+  menu.value = {
+    x: Math.min(e.clientX, window.innerWidth - 170),
+    y: Math.min(e.clientY, window.innerHeight - 200),
+    row: r,
+  };
+}
+
+function closeMenu() {
+  menu.value = null;
+}
+
+function menuAct(fn: (r: Row) => void) {
+  if (menu.value) fn(menu.value.row);
+  closeMenu();
+}
+
+onMounted(() => {
+  window.addEventListener('click', closeMenu);
+  window.addEventListener('keydown', onMenuKey);
+  window.addEventListener('scroll', closeMenu, true);
+  window.addEventListener('resize', closeMenu);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeMenu);
+  window.removeEventListener('keydown', onMenuKey);
+  window.removeEventListener('scroll', closeMenu, true);
+  window.removeEventListener('resize', closeMenu);
+});
+
+function onMenuKey(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeMenu();
 }
 
 function deleteDomain(id: string) {
@@ -189,6 +289,7 @@ function onResizeDown(e: PointerEvent) {
       <div class="ds-head">行域（{{ store.domainCount }}）</div>
       <div
         v-for="d in domainsView"
+        :id="`al-domain-${d.id}`"
         :key="d.id"
         class="domain-row"
         :class="{ sel: d.id === store.selectedDomainId }"
@@ -197,6 +298,12 @@ function onResizeDown(e: PointerEvent) {
         <span class="d-name">R{{ d.row }}</span>
         <span class="d-info">第 {{ d.page + 1 }} 页 · {{ d.count }} 锚点{{ d.hasBase ? ' · 已设基准' : '' }}</span>
         <span class="ops" @click.stop>
+          <button
+            class="mini"
+            type="button"
+            title="按域框重新识别谱行（已有锚点不重建，空标签回填）"
+            @click="store.recognizeDomain(d.id)"
+          >♻</button>
           <button
             class="mini danger"
             type="button"
@@ -244,10 +351,32 @@ function onResizeDown(e: PointerEvent) {
       </div>
     </div>
 
-    <div v-for="g in groups" :key="g.key" class="group">
+    <div
+      v-for="g in groups"
+      :id="g.domainId ? `al-group-${g.domainId}` : undefined"
+      :key="g.key"
+      class="group"
+    >
       <div class="g-head">
-        <span class="g-title">{{ g.title }}</span>
+        <span
+          class="g-title"
+          :class="{ jump: !!g.domainId }"
+          :title="g.domainId ? '点击级联跳转到上方行域管理对应行' : ''"
+          @click="jumpGroupToDomain(g)"
+        >{{ g.title }}</span>
         <span class="g-count">{{ g.rows.length }}</span>
+        <label
+          class="edit-toggle"
+          title="本组编辑开关：开启后点击该组网格单元可直接修改识别值；方向键 ←→ 序列前后、↑↓ 跨行域级联（级联不跨页）"
+          @click.stop
+        >
+          <input
+            type="checkbox"
+            :checked="store.isGroupEditing(g.key)"
+            @change="store.toggleGroupEdit(g.key, ($event.target as HTMLInputElement).checked)"
+          />
+          编辑
+        </label>
         <button class="mini" type="button" @click="toggleBatch(g.key)">批量赋值</button>
       </div>
       <div v-if="batchKey === g.key" class="batch">
@@ -258,7 +387,8 @@ function onResizeDown(e: PointerEvent) {
         ></textarea>
         <button class="mini primary" type="button" @click="applyBatch(g)">按序应用</button>
       </div>
-      <!-- 网格：每格 = 锚点图标 + 二维位置索引 + 识别值（只读） -->
+      <!-- 网格：每格 = 锚点图标 + 二维位置索引 + 识别值；
+           左键选中（编辑开关开启时直接改值），右键 = 选项框（基准/插入/移序/删除） -->
       <div class="agrid">
         <div
           v-for="r in g.rows"
@@ -266,8 +396,9 @@ function onResizeDown(e: PointerEvent) {
           :key="r.id"
           class="cell"
           :class="{ sel: r.id === store.selectedAnchorId }"
-          :title="`位置 ${r.col >= 0 ? `R${g.title.match(/R(\d+)/)?.[1] ?? '?'}` : '#'}-${r.col >= 0 ? r.col : ''} · ${r.isBase ? '基准锚点 · ' : ''}${r.source === 'manual' ? '手动' : '自动识别'}`"
-          @click="selectRow(r)"
+          :title="`位置 ${r.col >= 0 ? `R${g.title.match(/R(\d+)/)?.[1] ?? '?'}` : '#'}-${r.col >= 0 ? r.col : ''} · ${r.isBase ? '基准锚点 · ' : ''}${r.source === 'manual' ? '手动' : '自动识别'} · 右键更多操作`"
+          @click="onCellClick(r)"
+          @contextmenu.prevent="openMenu(r, $event)"
         >
           <div class="cell-top">
             <span class="ic" :class="{ manual: r.source === 'manual' }">
@@ -280,23 +411,41 @@ function onResizeDown(e: PointerEvent) {
             <span class="seq">{{ r.col >= 0 ? r.col : store.doc.anchors.findIndex((e) => e.id === r.id) + 1 }}</span>
             <span v-if="r.isBase" class="base-mark" title="基准锚点：决定域内所有锚点 y">基</span>
           </div>
-          <span class="label" :class="{ empty: !r.label }">{{ r.label || (r.source === 'auto' ? '待补' : '手动') }}</span>
-          <span class="ops" @click.stop>
-            <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
-            <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
-            <button class="mini" type="button" title="在此锚点之后插入新锚点" @click="insertAfter(r)">⤵</button>
-            <button
-              v-if="r.domainId"
-              class="mini base"
-              type="button"
-              title="设为基准锚点（域内所有锚点 y 对齐到它）"
-              @click="setBase(r)"
-            >⌖</button>
-            <button class="mini danger" type="button" title="删除锚点" @click="remove(r)">✕</button>
-          </span>
+          <input
+            v-if="editingId === r.id"
+            ref="editingInput"
+            v-model="editText"
+            class="label-edit"
+            placeholder="识别值，如 5"
+            @click.stop
+            @keydown="onEditKey"
+            @blur="commitEdit"
+          />
+          <span v-else class="label" :class="{ empty: !r.label }">{{ r.label || (r.source === 'auto' ? '待补' : '手动') }}</span>
         </div>
       </div>
     </div>
+
+    <!-- 右键选项框：设基准/插入/移序/删除 -->
+    <Teleport to="body">
+      <div
+        v-if="menu"
+        class="al-menu"
+        :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+        @contextmenu.prevent.stop
+      >
+        <button
+          v-if="menu.row.domainId && !menu.row.isBase"
+          type="button"
+          @click="menuAct(setBase)"
+        >⌖ 设为基准锚点</button>
+        <span v-if="menu.row.domainId && menu.row.isBase" class="al-menu-note">⌖ 当前为基准锚点</span>
+        <button type="button" @click="menuAct(insertAfter)">⤵ 在此之后插入</button>
+        <button type="button" @click="menuAct((r) => store.moveAnchorUp(r.id))">↑ 序列前移</button>
+        <button type="button" @click="menuAct((r) => store.moveAnchorDown(r.id))">↓ 序列后移</button>
+        <button class="danger" type="button" @click="menuAct(remove)">✕ 删除锚点</button>
+      </div>
+    </Teleport>
   </aside>
 </template>
 
@@ -346,6 +495,22 @@ function onResizeDown(e: PointerEvent) {
   padding: 16px 12px;
   color: var(--text-muted);
   font-size: 13px;
+}
+/* 面板头编辑开关（网格编辑） */
+.edit-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.edit-toggle input {
+  accent-color: var(--accent, #2563eb);
+  cursor: pointer;
 }
 /* ---- 行域管理 ---- */
 .domain-sec {
@@ -445,6 +610,14 @@ function onResizeDown(e: PointerEvent) {
 }
 .g-title {
   flex: 1;
+}
+/* 可级联跳转的分组标题（点它跳到上方行域管理对应行） */
+.g-title.jump {
+  cursor: pointer;
+}
+.g-title.jump:hover {
+  color: var(--accent, #2563eb);
+  text-decoration: underline;
 }
 .g-count {
   font-size: 11px;
@@ -576,6 +749,19 @@ function onResizeDown(e: PointerEvent) {
   white-space: nowrap;
   line-height: 18px;
 }
+/* 网格编辑：行内改值输入框 */
+.label-edit {
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  text-align: center;
+  border: 1px solid var(--primary, #2563eb);
+  border-radius: 4px;
+  padding: 1px 4px;
+  line-height: 16px;
+  color: var(--text);
+  background: var(--surface);
+}
 .label.empty {
   color: var(--text-muted);
   font-size: 11px;
@@ -595,5 +781,43 @@ function onResizeDown(e: PointerEvent) {
 }
 .cell:hover .ops {
   display: flex;
+}
+/* ---- 右键选项框（Teleport 到 body） ---- */
+.al-menu {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  min-width: 156px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
+  padding: 4px;
+  gap: 1px;
+}
+.al-menu button {
+  border: none;
+  background: none;
+  text-align: left;
+  padding: 7px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text);
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.al-menu button:hover {
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, transparent);
+}
+.al-menu button.danger {
+  color: #dc2626;
+}
+.al-menu-note {
+  padding: 7px 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 </style>
