@@ -150,7 +150,8 @@ export const useJianpuStore = defineStore('jianpu', {
       this.lastMessage = '';
       try {
         const img = await loadImage(page.dataUrl);
-        const scale = Math.min(1, 1400 / img.naturalWidth);
+        // 分辨率上限 2200px：保证小字号/长页面谱面的数字足够清晰（Worker 端约 300ms 级）
+        const scale = Math.min(1, 2200 / img.naturalWidth);
         const cw = Math.max(1, Math.round(img.naturalWidth * scale));
         const ch = Math.max(1, Math.round(img.naturalHeight * scale));
         const canvas = document.createElement('canvas');

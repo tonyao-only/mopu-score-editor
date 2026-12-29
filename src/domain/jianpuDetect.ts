@@ -1,13 +1,17 @@
 /**
  * 简谱版面分析（纯函数，Worker 中运行）。
  *
- * 算法（已在真实简谱照片上验证，见 IB-20261229-002）：
+ * 算法（已在真实简谱照片上验证，见 IB-20261229-002/004/005）：
  *   1. 全图灰度 + Otsu 二值化（自动适应深色背景/负片）
- *   2. 水平投影分行（谱行、歌词行、标题行各自成带）
- *   3. 行内先剔除「连线行」（时值下划线/连音弧会把整行音符连成一片，
+ *   2. 垂直投影栏分割：支持双栏/多栏谱面（ gutters = 纵向近空白带，
+ *      仅少量标题墨迹可容忍）；逐栏独立分行分析
+ *   3. 水平投影分行（谱行、歌词行、标题行各自成带）
+ *   4. 行内先剔除「连线行」（时值下划线/连音弧会把整行音符连成一片，
  *      表现为单行墨迹长度远超字高），再用列投影切分出单个符号框
- *   4. 小点（八度点/附点）并入最近数字；随后按宽高特征把符号分为
+ *   5. 小点（八度点/附点）并入最近数字；随后按宽高特征把符号分为
  *      数字 / 小点 / 小节线 / 延时线四类——锚点只生成在数字正下方
+ *   6. 小点行归并（后处理）：八度点/附点因行间空隙独立成带时，
+ *      并回相邻行最近符号，避免小点被误判为数字
  *
  * 定位：启发式「提案」——识别结果仅为候选锚点，允许识别不全，
  * 由用户勾选接受、手动补插与编辑。
@@ -17,7 +21,7 @@
 export type TokenKind = 'digit' | 'dot' | 'bar' | 'dash';
 
 export interface DetectToken {
-  /** 归一化 0..1 符号外接框（已并入其低音点/附点） */
+  /** 归一化 0..1 符号外接框（相对整页，已并入其低音点/附点） */
   x0: number;
   y0: number;
   x1: number;
@@ -32,7 +36,7 @@ export type DetectLineKind = 'note' | 'meta' | 'text';
 export interface DetectResultLine {
   index: number;
   tokens: DetectToken[];
-  /** 行底（归一化）——锚点生成 y = bottom + pad，即音符数字下方 */
+  /** 行底（归一化） */
   bottom: number;
   /** 启发式：疑似谱行（有连线行或音符宽高比偏窄），用于默认勾选 */
   likelyNote: boolean;
@@ -64,35 +68,80 @@ function otsu(hist: Uint32Array, total: number): number {
   return best;
 }
 
-export function detectLines(
+/** 垂直投影栏分割：返回内容区域。多栏返回各栏，失败返回整页。 */
+function splitColumns(
+  bin: Uint8Array,
   w: number,
   h: number,
-  rgba: Uint8ClampedArray,
-): DetectResultLine[] {
-  const n = w * h;
-  const gray = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const j = i * 4;
-    gray[i] = ((rgba[j] * 299 + rgba[j + 1] * 587 + rgba[j + 2] * 114) / 1000) | 0;
+): { xs: number; xe: number }[] {
+  // 每个 x 上有墨的行数——真正的栏间空隙即使有居中标题，墨行也只占页高极小比例
+  const rowCount = new Int32Array(w);
+  for (let y = 0; y < h; y++) {
+    const base = y * w;
+    for (let x = 0; x < w; x++) if (bin[base + x]) rowCount[x]++;
   }
+  const gutterThr = Math.max(2, Math.round(h * 0.03));
+  // 关键：栏间隙必须是「足够宽」的连续空白带——音符之间的列间隙同样
+  // 接近全空白但宽度很小（<3% 页宽），不能据此分栏
+  const minGutter = Math.max(20, Math.round(w * 0.03));
+  const minRegion = Math.round(w * 0.12);
 
-  const hist = new Uint32Array(256);
-  for (let i = 0; i < n; i++) hist[gray[i]]++;
-  const thr = otsu(hist, n);
-  let inkCount = 0;
-  for (let i = 0; i < n; i++) if (gray[i] < thr) inkCount++;
-  const darkIsInk = inkCount <= n / 2;
-  const bin = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    bin[i] = (darkIsInk ? gray[i] < thr : gray[i] > thr) ? 1 : 0;
+  // 收集连续空白带（候选栏间隙，含页边距）
+  const cuts: { xs: number; xe: number }[] = [];
+  let x = 0;
+  while (x < w) {
+    if (rowCount[x] <= gutterThr) {
+      const gs = x;
+      while (x < w && rowCount[x] <= gutterThr) x++;
+      const ge = x - 1;
+      if (ge - gs + 1 >= minGutter) cuts.push({ xs: gs, xe: ge });
+    } else {
+      x++;
+    }
   }
+  if (cuts.length < 2) return [{ xs: 0, xe: w - 1 }];
 
-  // ---- 水平投影分行 ----
+  // 栏间隙之间为候选区域，过滤过窄区域
+  const regions: { xs: number; xe: number }[] = [];
+  let prevEnd = -1;
+  for (const c of cuts) {
+    if (c.xs - prevEnd - 1 >= minRegion) regions.push({ xs: prevEnd + 1, xe: c.xs - 1 });
+    prevEnd = c.xe;
+  }
+  if (w - 1 - prevEnd >= minRegion) regions.push({ xs: prevEnd + 1, xe: w - 1 });
+
+  // 区域须确有内容；栏数 2..4 之外视为误判，退回整页
+  const valid = regions.filter((r) => {
+    let ink = 0;
+    for (let y = 0; y < h && ink <= 64; y++) {
+      const base = y * w;
+      for (let xx = r.xs; xx <= r.xe; xx++) {
+        if (bin[base + xx]) ink++;
+      }
+    }
+    return ink > 64;
+  });
+  if (valid.length < 2 || valid.length > 4) return [{ xs: 0, xe: w - 1 }];
+  return valid;
+}
+
+/** 逐栏分行分析，结果追加到 results（token 坐标归一化到整页） */
+function analyzeRegion(
+  bin: Uint8Array,
+  w: number,
+  h: number,
+  xs: number,
+  xe: number,
+  results: DetectResultLine[],
+): void {
+  const rw = xe - xs + 1;
+
+  // ---- 水平投影分行（区域内）----
   const rowDensity = new Int32Array(h);
   for (let y = 0; y < h; y++) {
     const base = y * w;
     let c = 0;
-    for (let x = 0; x < w; x++) if (bin[base + x]) c++;
+    for (let x = xs; x <= xe; x++) if (bin[base + x]) c++;
     rowDensity[y] = c;
   }
   let maxDensity = 0;
@@ -115,8 +164,7 @@ export function detectLines(
     }
   }
 
-  // ---- 逐行分析 ----
-  const results: DetectResultLine[] = [];
+  // ---- 逐带分析 ----
   for (const band of bands) {
     const bh = band.ye - band.ys + 1;
 
@@ -126,7 +174,7 @@ export function detectLines(
       const base = yy * w;
       let run = 0;
       let mx = 0;
-      for (let x = 0; x < w; x++) {
+      for (let x = xs; x <= xe; x++) {
         if (bin[base + x]) {
           run++;
           if (run > mx) mx = run;
@@ -145,10 +193,10 @@ export function detectLines(
     if (!glyphRows.length) continue;
 
     // 列投影（剔除连线行后）
-    const colDensity = new Int32Array(w);
+    const colDensity = new Int32Array(rw);
     for (const yy of glyphRows) {
       const base = yy * w;
-      for (let x = 0; x < w; x++) if (bin[base + x]) colDensity[x]++;
+      for (let x = xs; x <= xe; x++) if (bin[base + x]) colDensity[x - xs]++;
     }
 
     // 切分 token
@@ -156,24 +204,24 @@ export function detectLines(
     const tokens: Token[] = [];
     {
       let x = 0;
-      while (x < w) {
+      while (x < rw) {
         if (colDensity[x] > 0) {
-          const xs = x;
-          while (x < w && colDensity[x] > 0) x++;
-          const xe = x - 1;
+          const cxs = x;
+          while (x < rw && colDensity[x] > 0) x++;
+          const cxe = x - 1;
           let ty0 = -1;
           let ty1 = -1;
           for (const yy of glyphRows) {
             const base = yy * w;
-            for (let xx = xs; xx <= xe; xx++) {
+            for (let xx = xs + cxs; xx <= xs + cxe; xx++) {
               if (bin[base + xx]) {
                 if (ty0 === -1) ty0 = yy;
                 ty1 = yy;
               }
             }
           }
-          if (xe - xs + 1 >= 3 && ty0 !== -1) {
-            tokens.push({ x0: xs, y0: ty0, x1: xe, y1: ty1 });
+          if (cxe - cxs + 1 >= 3 && ty0 !== -1) {
+            tokens.push({ x0: xs + cxs, y0: ty0, x1: xs + cxe, y1: ty1 });
           }
         } else {
           x++;
@@ -233,12 +281,12 @@ export function detectLines(
     const likelyNote = (hasLine || medianAspect < 0.85) && digitCount >= 6;
 
     // 独立内容（调号/拍号/速度块，如「1 = A  4/4  ♩ = 88」）启发式：
-    // 非谱行、符号不多、横向跨度小，且位于页面上部或含宽扁符号（"="、分数线）
+    // 非谱行、符号不多、栏内横向跨度小，且位于页面上部或含宽扁符号（"="、分数线）
     let xMin = 1;
     let xMax = 0;
     for (const m of mains) {
-      const nx0 = m.x0 / w;
-      const nx1 = m.x1 / w;
+      const nx0 = (m.x0 - xs) / rw;
+      const nx1 = (m.x1 - xs) / rw;
       if (nx0 < xMin) xMin = nx0;
       if (nx1 > xMax) xMax = nx1;
     }
@@ -271,6 +319,35 @@ export function detectLines(
       kind,
     });
   }
+}
+
+export function detectLines(
+  w: number,
+  h: number,
+  rgba: Uint8ClampedArray,
+): DetectResultLine[] {
+  const n = w * h;
+  const gray = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    gray[i] = ((rgba[j] * 299 + rgba[j + 1] * 587 + rgba[j + 2] * 114) / 1000) | 0;
+  }
+
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hist[gray[i]]++;
+  const thr = otsu(hist, n);
+  let inkCount = 0;
+  for (let i = 0; i < n; i++) if (gray[i] < thr) inkCount++;
+  const darkIsInk = inkCount <= n / 2;
+  const bin = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    bin[i] = (darkIsInk ? gray[i] < thr : gray[i] > thr) ? 1 : 0;
+  }
+
+  // ---- 栏分割 + 逐栏分析 ----
+  const results: DetectResultLine[] = [];
+  const regions = splitColumns(bin, w, h);
+  for (const r of regions) analyzeRegion(bin, w, h, r.xs, r.xe, results);
 
   // ---- 小点行归并（后处理）----
   // 八度点/附点若因行间空隙被切成独立行（裁剪紧凑的照片常见），
@@ -289,8 +366,11 @@ export function detectLines(
       return s.length ? s[s.length >> 1] : 0;
     };
 
-    const tryMergeInto = (l: DetectResultLine, target: DetectResultLine): boolean => {
-      for (const t of l.tokens) {
+    const mergeTokensInto = (
+      src: DetectResultLine,
+      target: DetectResultLine,
+    ): void => {
+      for (const t of src.tokens) {
         const cx = ((t.x0 + t.x1) / 2) * w;
         let best: DetectToken | null = null;
         let bestDist = Infinity;
@@ -311,7 +391,7 @@ export function detectLines(
         }
       }
       target.tokens.sort((a, b) => a.x0 - b.x0);
-      target.bottom = Math.max(target.bottom, l.bottom);
+      target.bottom = Math.max(target.bottom, src.bottom);
       // 归并后重估：并入的低音点会拉大符号高宽比，可能把数字行升回 note
       let aspectSum = 0;
       let digitCount = 0;
@@ -327,7 +407,6 @@ export function detectLines(
         target.likelyNote = true;
         target.kind = 'note';
       }
-      return true;
     };
 
     for (let i = results.length - 1; i >= 0; i--) {
@@ -338,14 +417,21 @@ export function detectLines(
         const prev = results[i - 1];
         const next = results[i + 1];
         // 优先并入上一行（低音点），上一行不存在或距离过远则试下一行（高音点）
-        const gapPrev = prev ? (Math.min(...l.tokens.map((t) => t.y0)) - Math.max(...prev.tokens.map((t) => t.y1))) * h : Infinity;
+        const gapPrev = prev
+          ? (Math.min(...l.tokens.map((t) => t.y0)) -
+              Math.max(...prev.tokens.map((t) => t.y1))) *
+            h
+          : Infinity;
         if (prev && gapPrev <= gMedW * 2.5) {
-          tryMergeInto(l, prev);
+          mergeTokensInto(l, prev);
           results.splice(i, 1);
         } else if (next) {
-          const gapNext = (Math.min(...next.tokens.map((t) => t.y0)) - Math.max(...l.tokens.map((t) => t.y1))) * h;
+          const gapNext =
+            (Math.min(...next.tokens.map((t) => t.y0)) -
+              Math.max(...l.tokens.map((t) => t.y1))) *
+            h;
           if (gapNext <= gMedW * 2.5) {
-            tryMergeInto(l, next);
+            mergeTokensInto(l, next);
             results.splice(i, 1);
           }
         }

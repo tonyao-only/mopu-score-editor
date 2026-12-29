@@ -84,12 +84,18 @@ export function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-/** 读序比较：页 → 行内 y → x（从左到右） */
+/**
+ * 读序比较：页 → 识别行序 → 行内 x（从左到右）。
+ * 行号优先于 y：多栏谱面的检测行号已按「左栏全部行 → 右栏全部行」生成，
+ * 按 y 排序会左右栏交错，按行号才是正确读序。手动锚点（line=-1）退回 y,x。
+ */
 export function cmpReading(
-  a: Pick<JianpuAnchor, 'page' | 'y' | 'x'>,
-  b: Pick<JianpuAnchor, 'page' | 'y' | 'x'>,
+  a: Pick<JianpuAnchor, 'page' | 'line' | 'y' | 'x'>,
+  b: Pick<JianpuAnchor, 'page' | 'line' | 'y' | 'x'>,
 ): number {
-  return a.page - b.page || a.y - b.y || a.x - b.x;
+  if (a.page !== b.page) return a.page - b.page;
+  if (a.line >= 0 && b.line >= 0 && a.line !== b.line) return a.line - b.line;
+  return a.y - b.y || a.x - b.x;
 }
 
 export function makeAnchor(
