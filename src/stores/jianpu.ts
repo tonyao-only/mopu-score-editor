@@ -103,6 +103,10 @@ export const useJianpuStore = defineStore('jianpu', {
     metaCount(state): number {
       return state.doc.metas.length;
     },
+    /** 当前页锚点数（工具栏「清空本页」可用性） */
+    pageAnchorsCount(state): number {
+      return state.doc.anchors.filter((a) => a.page === state.currentPage).length;
+    },
   },
 
   actions: {
@@ -185,13 +189,25 @@ export const useJianpuStore = defineStore('jianpu', {
 
     /**
      * 接受勾选行：
-     * - 谱行/文本行 → 每个符号在数字下方生成锚点，按读序插入（后续锚点序号自动重排）
+     * - 谱行/文本行 → 每个数字符号在正下方生成锚点（OCR 自动填标签），
+     *   与既有锚点位置过近的跳过（防重复接受堆叠），按读序插入
      * - 独立内容行（调号/拍号/速度块）→ 整块合并为一条独立内容，不生成逐音锚点
      */
     acceptSelectedLines() {
       const pageIdx = this.currentPage;
       const created: JianpuAnchor[] = [];
       const createdMetas: JianpuMeta[] = [];
+      let skipped = 0;
+      const nearDup = (x: number, y: number): boolean =>
+        this.doc.anchors.some(
+          (a) =>
+            a.page === pageIdx &&
+            Math.abs(a.x - x) < 0.012 &&
+            Math.abs(a.y - y) < 0.022,
+        ) ||
+        created.some(
+          (c) => Math.abs(c.x - x) < 0.012 && Math.abs(c.y - y) < 0.022,
+        );
       for (const li of this.selectedLines) {
         const line = this.detectedLines[li];
         if (!line) continue;
@@ -205,6 +221,18 @@ export const useJianpuStore = defineStore('jianpu', {
             y0 = Math.min(y0, t.y0);
             x1 = Math.max(x1, t.x1);
             y1 = Math.max(y1, t.y1);
+          }
+          // 与既有独立内容重叠的跳过
+          if (
+            this.doc.metas.some(
+              (m) =>
+                m.page === pageIdx &&
+                Math.abs(m.x - x0) < 0.02 &&
+                Math.abs(m.y - y0) < 0.02,
+            )
+          ) {
+            skipped++;
+            continue;
           }
           createdMetas.push({
             id: newId(),
@@ -223,30 +251,80 @@ export const useJianpuStore = defineStore('jianpu', {
           // 只为数字符号落锚：小节线/延时线/孤立小点不生成锚点，
           // 锚尖贴该符号（含并入的低音点）正下方，而非整行最低点
           if (t.kind !== 'digit') continue;
+          const nx = clamp01((t.x0 + t.x1) / 2);
+          const ny = clamp01(t.y1 + 0.01);
+          if (nearDup(nx, ny)) {
+            skipped++;
+            continue;
+          }
           created.push(
             makeAnchor({
               page: pageIdx,
               line: li,
-              label: '',
-              x: clamp01((t.x0 + t.x1) / 2),
-              y: clamp01(t.y1 + 0.01),
+              label: t.label ?? '',
+              x: nx,
+              y: ny,
               source: 'auto',
             }),
           );
         }
       }
-      if (!created.length && !createdMetas.length) return;
+      if (!created.length && !createdMetas.length) {
+        this.lastMessage = skipped
+          ? `本次未新增（${skipped} 个位置已有锚点/独立内容，防堆叠跳过）`
+          : '所选行没有数字符号';
+        return;
+      }
       if (created.length) insertAnchorsReadingOrder(this.doc, created);
       if (createdMetas.length) this.doc.metas.push(...createdMetas);
       this.doc.anchors = [...this.doc.anchors];
       this.doc.metas = [...this.doc.metas];
       const parts: string[] = [];
-      if (created.length) parts.push(`已生成 ${created.length} 个锚点`);
+      const labeled = created.filter((a) => a.label).length;
+      if (created.length) {
+        parts.push(
+          `已生成 ${created.length} 个锚点${labeled ? `（OCR 识别 ${labeled} 个标签）` : ''}`,
+        );
+      }
       if (createdMetas.length) {
         parts.push(`${createdMetas.length} 条独立内容（请在右侧标注类型与内容）`);
       }
-      parts.push('其后锚点序号已自动重排');
+      if (skipped) parts.push(`防堆叠跳过 ${skipped} 个已存在位置`);
       this.lastMessage = parts.join('；');
+    },
+
+    /** 清空当前页全部锚点（重新识别前用） */
+    clearPageAnchors() {
+      const before = this.doc.anchors.length;
+      this.doc.anchors = this.doc.anchors.filter((a) => a.page !== this.currentPage);
+      const removed = before - this.doc.anchors.length;
+      this.selectedAnchorId = null;
+      this.lastMessage = removed
+        ? `已清空本页 ${removed} 个锚点`
+        : '本页没有锚点';
+    },
+
+    /** 全文档去重：移除位置过近的重复锚点（保留序列靠前者） */
+    removeDuplicateAnchors() {
+      const kept: JianpuAnchor[] = [];
+      let removed = 0;
+      for (const a of this.doc.anchors) {
+        const dup = kept.some(
+          (k) =>
+            k.page === a.page &&
+            Math.abs(k.x - a.x) < 0.012 &&
+            Math.abs(k.y - a.y) < 0.022,
+        );
+        if (dup) removed++;
+        else kept.push(a);
+      }
+      if (!removed) {
+        this.lastMessage = '未发现重复锚点';
+        return;
+      }
+      this.doc.anchors = kept;
+      this.selectedAnchorId = null;
+      this.lastMessage = `已移除 ${removed} 个重复锚点（其后序号已重排）`;
     },
 
     selectMeta(id: string | null) {

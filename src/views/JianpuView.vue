@@ -121,6 +121,20 @@ onBeforeUnmount(() => {
       </button>
 
       <span class="stats">锚点 {{ store.anchorCount }} · 独立内容 {{ store.metaCount }}</span>
+      <button
+        class="btn"
+        type="button"
+        :disabled="!store.anchorCount"
+        title="移除位置过近的重复锚点（多次接受识别会堆叠）"
+        @click="store.removeDuplicateAnchors()"
+      >清理重复</button>
+      <button
+        class="btn danger"
+        type="button"
+        :disabled="!store.page || !store.pageAnchorsCount"
+        title="清空当前页全部锚点后重新识别"
+        @click="store.clearPageAnchors()"
+      >清空本页</button>
       <span v-if="store.lastMessage" class="msg">{{ store.lastMessage }}</span>
       <button class="btn danger" type="button" @click="store.newDoc()">新建文档</button>
     </div>
