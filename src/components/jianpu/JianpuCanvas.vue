@@ -91,6 +91,11 @@ function onMove(e: PointerEvent) {
 
 function onUp() {
   window.removeEventListener('pointermove', onMove);
+  // 兜底：识别行锚点拖拽结束后强制该行 y 一致（任何路径改动的 y 都会被归位）
+  if (dragId) {
+    const a = store.doc.anchors.find((e) => e.id === dragId);
+    if (a && a.line >= 0) store.alignLineY(a.page, a.line);
+  }
   dragId = null;
 }
 

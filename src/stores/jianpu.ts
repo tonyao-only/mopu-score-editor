@@ -2,7 +2,7 @@
  * 简谱工作台状态：页面图片、锚点规范序列、识别结果、视图状态。
  * 持久化：锚点与页面元数据写 localStorage；图片 dataUrl 过大时自动剥离（needsImage 标记）。
  */
-import { defineStore } from 'pinia';
+import { defineStore, acceptHMRUpdate } from 'pinia';
 import {
   clamp01,
   cmpReading,
@@ -507,3 +507,9 @@ export const useJianpuStore = defineStore('jianpu', {
     },
   },
 });
+
+// Vite HMR：store 模块变更时同步替换动作定义，
+// 否则运行中的 store 实例会保留旧逻辑（如 y 锁定不生效）
+if (import.meta.hot) {
+  acceptHMRUpdate(useJianpuStore, import.meta.hot);
+}
