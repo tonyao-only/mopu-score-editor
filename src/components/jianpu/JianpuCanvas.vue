@@ -167,10 +167,19 @@ defineExpose({ fitZoom });
           class="jp-anchor"
           :class="{ sel: a.id === store.selectedAnchorId, manual: a.source === 'manual' }"
           :style="{ left: a.x * 100 + '%', top: a.y * 100 + '%' }"
+          :title="`#${seqMap.get(a.id)} ${a.label || '待补'}`"
           @pointerdown="onAnchorDown($event, a.id)"
         >
-          <div class="tick"></div>
-          <div class="tag">
+          <!-- 放大镜锚点：纯 SVG 绘制（圆环 + 内十字 + 倾斜手柄），任意缩放不失真 -->
+          <svg class="mag" viewBox="0 0 24 24" aria-hidden="true">
+            <g transform="rotate(-14 12 12)">
+              <circle class="lens" cx="10" cy="10" r="6.5" />
+              <line class="plus-v" x1="10" y1="7" x2="10" y2="13" />
+              <line class="plus-h" x1="7" y1="10" x2="13" y2="10" />
+              <line class="handle" x1="15.2" y1="15.2" x2="20.6" y2="20.6" />
+            </g>
+          </svg>
+          <div class="bubble">
             <span class="seq">{{ seqMap.get(a.id) }}</span>
             <span class="lbl">{{ a.label || '?' }}</span>
           </div>
@@ -216,65 +225,95 @@ defineExpose({ fitZoom });
   border-color: rgba(37, 99, 235, 0.9);
   background: rgba(37, 99, 235, 0.08);
 }
+/* ---- 放大镜锚点：画布上只留图标，文字信息在右侧表格（解决堆叠） ---- */
 .jp-anchor {
   position: absolute;
-  transform: translateX(-50%);
+  width: 0;
+  height: 0;
   cursor: grab;
   touch-action: none;
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.45));
+  color: var(--accent);
+  filter: drop-shadow(0 1px 2.5px rgba(0, 0, 0, 0.5));
+}
+.jp-anchor.manual {
+  color: #d97706;
 }
 .jp-anchor:active {
   cursor: grabbing;
 }
-.jp-anchor .tick {
-  width: 3px;
-  height: 10px;
-  margin: 0 auto;
-  background: var(--accent);
-  border-radius: 1.5px;
+.jp-anchor .mag {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  /* 镜片中心大致对准锚点（锚点在数字底部下方），手柄朝右下 */
+  transform: translate(-50%, -58%);
+  overflow: visible;
 }
-.jp-anchor.manual .tick {
-  background: #d97706;
+.jp-anchor .lens {
+  fill: rgba(255, 255, 255, 0.28);
+  stroke: currentColor;
+  stroke-width: 2.4;
 }
-.jp-anchor.sel .tick {
-  height: 16px;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.5);
+.jp-anchor .plus-v,
+.jp-anchor .plus-h {
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
 }
-/* 锚点标签：实心强调色胶囊，与谱面黑色数字明显区分 */
-.jp-anchor .tag {
-  margin-top: 1px;
-  display: inline-flex;
+.jp-anchor .handle {
+  stroke: currentColor;
+  stroke-width: 3.2;
+  stroke-linecap: round;
+}
+.jp-anchor:hover .mag {
+  width: 24px;
+  height: 24px;
+}
+.jp-anchor.sel .mag {
+  width: 28px;
+  height: 28px;
+}
+.jp-anchor.sel {
+  color: #2563eb;
+}
+.jp-anchor.sel .lens {
+  fill: rgba(37, 99, 235, 0.18);
+}
+/* 序号/标签气泡：仅选中或悬停时出现，平时画布只有放大镜图标 */
+.jp-anchor .bubble {
+  position: absolute;
+  left: 12px;
+  top: -22px;
+  display: none;
   align-items: center;
   gap: 3px;
   white-space: nowrap;
   font-size: 10px;
-  line-height: 15px;
+  line-height: 16px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: 8px;
   background: var(--accent);
   border: 1px solid rgba(255, 255, 255, 0.55);
   color: #fff;
   font-weight: 700;
+  pointer-events: none;
+  z-index: 3;
 }
-.jp-anchor.manual .tag {
+.jp-anchor.manual .bubble {
   background: #d97706;
 }
-.jp-anchor.sel .tag {
-  outline: 2px solid rgba(37, 99, 235, 0.55);
-  outline-offset: 1px;
+.jp-anchor:hover .bubble,
+.jp-anchor.sel .bubble {
+  display: inline-flex;
 }
 .jp-anchor .seq {
   display: inline-block;
   min-width: 13px;
-  padding-left: 4px;
   border-right: 1px solid rgba(255, 255, 255, 0.45);
   padding-right: 4px;
   font-size: 9px;
   font-weight: 400;
   color: rgba(255, 255, 255, 0.85);
-}
-.jp-anchor .lbl {
-  font-weight: 700;
 }
 /* 独立内容（调号/拍号/速度）：琥珀色虚线框 + 角标 */
 .jp-meta {

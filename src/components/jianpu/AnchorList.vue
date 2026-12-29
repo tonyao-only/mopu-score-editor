@@ -18,6 +18,8 @@ interface Row {
   line: number;
   label: string;
   source: 'auto' | 'manual';
+  x: number;
+  y: number;
 }
 
 interface Group {
@@ -48,6 +50,8 @@ const groups = computed<Group[]>(() => {
       line: a.line,
       label: a.label,
       source: a.source,
+      x: a.x,
+      y: a.y,
     });
   });
   return out;
@@ -88,6 +92,11 @@ function insertAfter(r: Row) {
 
 function remove(r: Row) {
   store.deleteAnchor(r.id);
+}
+
+/** 位置数值（页内百分比，1 位小数）——与画布锚点一一对应 */
+function fmtPos(v: number): string {
+  return (v * 100).toFixed(1);
 }
 
 function selectMeta(id: string) {
@@ -159,28 +168,58 @@ function selectMeta(id: string) {
         ></textarea>
         <button class="mini primary" type="button" @click="applyBatch(g)">按序应用</button>
       </div>
-      <div
-        v-for="r in g.rows"
-        :key="r.id"
-        class="row"
-        :class="{ sel: r.id === store.selectedAnchorId }"
-        @click="selectRow(r)"
-      >
-        <span class="seq">{{ r.seq }}</span>
-        <input
-          class="label"
-          :value="r.label"
-          :placeholder="r.source === 'auto' ? '待补' : '手动'"
-          @click.stop
-          @input="store.updateAnchor(r.id, { label: ($event.target as HTMLInputElement).value })"
-        />
-        <span class="ops" @click.stop>
-          <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
-          <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
-          <button class="mini" type="button" title="在此锚点之后插入新锚点" @click="insertAfter(r)">⤵</button>
-          <button class="mini danger" type="button" title="删除锚点" @click="remove(r)">✕</button>
-        </span>
-      </div>
+      <!-- 表格：锚点图标+序号 | 位置 x/y | 识别值 | 操作 -->
+      <table class="tbl">
+        <thead>
+          <tr>
+            <th class="c-ic">锚点</th>
+            <th class="c-pos">位置 x/y%</th>
+            <th class="c-lbl">识别值</th>
+            <th class="c-ops"></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="r in g.rows"
+            :key="r.id"
+            class="trow"
+            :class="{ sel: r.id === store.selectedAnchorId }"
+            @click="selectRow(r)"
+          >
+            <td class="c-ic">
+              <span class="ic" :class="{ manual: r.source === 'manual' }">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <g transform="rotate(-14 12 12)">
+                    <circle class="lens" cx="10" cy="10" r="6.5" />
+                    <line class="plus-v" x1="10" y1="7" x2="10" y2="13" />
+                    <line class="plus-h" x1="7" y1="10" x2="13" y2="10" />
+                    <line class="handle" x1="15.2" y1="15.2" x2="20.6" y2="20.6" />
+                  </g>
+                </svg>
+              </span>
+              <span class="seq">{{ r.seq }}</span>
+            </td>
+            <td class="c-pos mono">{{ fmtPos(r.x) }} / {{ fmtPos(r.y) }}</td>
+            <td class="c-lbl">
+              <input
+                class="label"
+                :value="r.label"
+                :placeholder="r.source === 'auto' ? '待补' : '手动'"
+                @click.stop
+                @input="store.updateAnchor(r.id, { label: ($event.target as HTMLInputElement).value })"
+              />
+            </td>
+            <td class="c-ops">
+              <span class="ops" @click.stop>
+                <button class="mini" type="button" title="序列前移一位" @click="store.moveAnchorUp(r.id)">↑</button>
+                <button class="mini" type="button" title="序列后移一位" @click="store.moveAnchorDown(r.id)">↓</button>
+                <button class="mini" type="button" title="在此锚点之后插入新锚点" @click="insertAfter(r)">⤵</button>
+                <button class="mini danger" type="button" title="删除锚点" @click="remove(r)">✕</button>
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </aside>
 </template>
@@ -334,29 +373,93 @@ function selectMeta(id: string) {
   background: var(--bg);
   color: var(--text);
 }
-.row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 12px;
+/* ---- 锚点表格 ---- */
+.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.tbl th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  white-space: nowrap;
+}
+.trow {
   cursor: pointer;
 }
-.row:hover {
+.trow td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.trow:hover {
   background: var(--hover);
 }
-.row.sel {
+.trow.sel {
   background: var(--hover);
   box-shadow: inset 2px 0 0 var(--accent);
 }
-.seq {
-  width: 26px;
-  flex-shrink: 0;
+.c-ic {
+  white-space: nowrap;
+}
+/* 行内放大镜图标：与画布锚点同款 SVG，保证对应关系直观 */
+.ic {
+  display: inline-flex;
+  vertical-align: middle;
+  color: var(--accent);
+}
+.ic.manual {
+  color: #d97706;
+}
+.ic svg {
+  width: 15px;
+  height: 15px;
+  overflow: visible;
+}
+.ic .lens {
+  fill: rgba(37, 99, 235, 0.12);
+  stroke: currentColor;
+  stroke-width: 2.6;
+}
+.ic.manual .lens {
+  fill: rgba(217, 119, 6, 0.14);
+}
+.ic .plus-v,
+.ic .plus-h {
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+.ic .handle {
+  stroke: currentColor;
+  stroke-width: 3.4;
+  stroke-linecap: round;
+}
+.tbl .seq {
+  margin-left: 3px;
   font-size: 11px;
   color: var(--text-muted);
-  text-align: right;
+}
+.c-pos {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.mono {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.c-lbl {
+  width: 100%;
 }
 .label {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   font-size: 13px;
   border: 1px solid transparent;
@@ -370,14 +473,19 @@ function selectMeta(id: string) {
   border-color: var(--accent);
   background: var(--bg);
 }
+.c-ops {
+  white-space: nowrap;
+  text-align: right;
+}
 .ops {
   display: flex;
   gap: 3px;
   opacity: 0;
   transition: opacity 0.12s;
+  justify-content: flex-end;
 }
-.row:hover .ops,
-.row.sel .ops {
+.trow:hover .ops,
+.trow.sel .ops {
   opacity: 1;
 }
 </style>
