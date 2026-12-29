@@ -5,8 +5,11 @@
  */
 import { computed, ref } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
+import { META_KIND_NAMES, type MetaKind } from '@/domain/jianpu';
 
 const store = useJianpuStore();
+
+const META_KINDS = Object.keys(META_KIND_NAMES) as MetaKind[];
 
 interface Row {
   id: string;
@@ -86,6 +89,13 @@ function insertAfter(r: Row) {
 function remove(r: Row) {
   store.deleteAnchor(r.id);
 }
+
+function selectMeta(id: string) {
+  const m = store.doc.metas.find((e) => e.id === id);
+  if (m && m.page !== store.currentPage) store.gotoPage(m.page);
+  store.selectMeta(id);
+  store.setAddMode(false);
+}
 </script>
 
 <template>
@@ -97,6 +107,44 @@ function remove(r: Row) {
     <p v-if="!groups.length" class="al-empty">
       暂无锚点：导入图片后「自动识别本页」，或开启「添加锚点」手动放置。
     </p>
+
+    <!-- 独立内容（调号/拍号/速度等，不参与锚点序列） -->
+    <div v-if="store.doc.metas.length" class="meta-sec">
+      <div class="ms-head">独立内容（{{ store.metaCount }}）</div>
+      <div
+        v-for="m in store.doc.metas"
+        :key="m.id"
+        class="meta-row"
+        :class="{ sel: m.id === store.selectedMetaId }"
+        @click="selectMeta(m.id)"
+      >
+        <select
+          class="m-kind"
+          :value="m.kind"
+          :title="'内容类型'"
+          @click.stop
+          @change="store.updateMeta(m.id, { kind: ($event.target as HTMLSelectElement).value as MetaKind })"
+        >
+          <option v-for="k in META_KINDS" :key="k" :value="k">{{ META_KIND_NAMES[k] }}</option>
+        </select>
+        <input
+          class="m-text"
+          :value="m.text"
+          :placeholder="META_KIND_NAMES[m.kind] + '内容，如 1=A'"
+          @click.stop
+          @input="store.updateMeta(m.id, { text: ($event.target as HTMLInputElement).value })"
+        />
+        <span class="ops" @click.stop>
+          <button
+            class="mini danger"
+            type="button"
+            title="删除独立内容"
+            @click="store.deleteMeta(m.id)"
+          >✕</button>
+        </span>
+      </div>
+    </div>
+
     <div v-for="g in groups" :key="g.key" class="group">
       <div class="g-head">
         <span class="g-title">{{ groupTitle(g) }}</span>
@@ -170,6 +218,64 @@ function remove(r: Row) {
   padding: 16px 12px;
   color: var(--text-muted);
   font-size: 13px;
+}
+.meta-sec {
+  border-bottom: 1px solid var(--border);
+  background: rgba(217, 119, 6, 0.05);
+}
+.ms-head {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #d97706;
+}
+.meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+.meta-row:hover {
+  background: var(--hover);
+}
+.meta-row.sel {
+  background: var(--hover);
+  box-shadow: inset 2px 0 0 #d97706;
+}
+.m-kind {
+  flex-shrink: 0;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 1px 2px;
+}
+.m-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.m-text:focus {
+  outline: none;
+  border-color: #d97706;
+  background: var(--bg);
+}
+.meta-row .ops {
+  display: flex;
+  gap: 3px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.meta-row:hover .ops,
+.meta-row.sel .ops {
+  opacity: 1;
 }
 .group {
   border-bottom: 1px solid var(--border);

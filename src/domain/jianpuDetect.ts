@@ -20,6 +20,9 @@ export interface DetectToken {
   y1: number;
 }
 
+/** 行类型：note=谱行；meta=调号/拍号/速度等独立内容块；text=歌词/标题等文本行 */
+export type DetectLineKind = 'note' | 'meta' | 'text';
+
 export interface DetectResultLine {
   index: number;
   tokens: DetectToken[];
@@ -27,6 +30,8 @@ export interface DetectResultLine {
   bottom: number;
   /** 启发式：疑似谱行（有连线行或音符宽高比偏窄），用于默认勾选 */
   likelyNote: boolean;
+  /** 行内容类型（接受勾选时决定生成音符锚点还是独立内容条目） */
+  kind: DetectLineKind;
 }
 
 function otsu(hist: Uint32Array, total: number): number {
@@ -208,6 +213,31 @@ export function detectLines(
     const medianAspect = aspectSum / mains.length;
     const likelyNote = (hasLine || medianAspect < 0.85) && mains.length >= 6;
 
+    // 独立内容（调号/拍号/速度块，如「1 = A  4/4  ♩ = 88」）启发式：
+    // 非谱行、符号不多、横向跨度小，且位于页面上部或含宽扁符号（"="、分数线）
+    let xMin = 1;
+    let xMax = 0;
+    for (const m of mains) {
+      const nx0 = m.x0 / w;
+      const nx1 = m.x1 / w;
+      if (nx0 < xMin) xMin = nx0;
+      if (nx1 > xMax) xMax = nx1;
+    }
+    const rowCenter = (band.ys + band.ye) / 2 / h;
+    const hasWideFlat = mains.some(
+      (m) => (m.x1 - m.x0 + 1) / (m.y1 - m.y0 + 1) > 1.8 && m.x1 - m.x0 + 1 > medW,
+    );
+    let kind: DetectLineKind = 'text';
+    if (likelyNote) {
+      kind = 'note';
+    } else if (
+      mains.length <= 12 &&
+      xMax - xMin < 0.6 &&
+      (rowCenter < 0.3 || hasWideFlat)
+    ) {
+      kind = 'meta';
+    }
+
     results.push({
       index: results.length,
       tokens: mains.map((t) => ({
@@ -218,6 +248,7 @@ export function detectLines(
       })),
       bottom: bottom / h,
       likelyNote,
+      kind,
     });
   }
   return results;

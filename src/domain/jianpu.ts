@@ -32,12 +32,44 @@ export interface JianpuAnchor {
   source: 'auto' | 'manual';
 }
 
+/** 独立内容类型 */
+export type MetaKind = 'key' | 'time' | 'tempo' | 'title' | 'other';
+
+export const META_KIND_NAMES: Record<MetaKind, string> = {
+  key: '调号',
+  time: '拍号',
+  tempo: '速度',
+  title: '标题',
+  other: '其他',
+};
+
+/**
+ * 独立内容：调号/拍号/速度等非音符信息块（如「1 = A  4/4  ♩ = 88」）。
+ * 不参与锚点序列——后续功能以音符锚点为基准，独立内容单独管理。
+ */
+export interface JianpuMeta {
+  id: string;
+  /** 页索引（doc.pages 下标） */
+  page: number;
+  kind: MetaKind;
+  /** 内容文本（如 "1=A"，可编辑） */
+  text: string;
+  /** 归一化外接框 0..1（相对页面图片宽高） */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  source: 'auto' | 'manual';
+}
+
 export interface JianpuDoc {
   id: string;
   title: string;
   pages: JianpuPage[];
   /** 规范序列：按读序（页→行→从左到右）与插入操作维护 */
   anchors: JianpuAnchor[];
+  /** 独立内容（调号/拍号/速度等），与锚点序列无关 */
+  metas: JianpuMeta[];
 }
 
 export function newId(): string {

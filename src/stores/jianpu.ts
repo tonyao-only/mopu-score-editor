@@ -14,6 +14,8 @@ import {
   shiftAnchor,
   type JianpuAnchor,
   type JianpuDoc,
+  type JianpuMeta,
+  type MetaKind,
 } from '@/domain/jianpu';
 import { runDetect } from '@/domain/jianpuDetectClient';
 import type { DetectResultLine } from '@/domain/jianpuDetect';
@@ -21,7 +23,7 @@ import type { DetectResultLine } from '@/domain/jianpuDetect';
 const LS_KEY = 'score-editor:jianpu:doc:v1';
 
 function emptyDoc(): JianpuDoc {
-  return { id: newId(), title: '未命名简谱', pages: [], anchors: [] };
+  return { id: newId(), title: '未命名简谱', pages: [], anchors: [], metas: [] };
 }
 
 function loadDoc(): JianpuDoc | null {
@@ -32,6 +34,8 @@ function loadDoc(): JianpuDoc | null {
     if (!doc || !Array.isArray(doc.anchors) || !Array.isArray(doc.pages)) {
       return null;
     }
+    // 旧版本数据无 metas 字段，兼容补齐
+    if (!Array.isArray(doc.metas)) doc.metas = [];
     return doc;
   } catch {
     return null;
@@ -71,6 +75,10 @@ export const useJianpuStore = defineStore('jianpu', {
     selectedAnchorId: null as string | null,
     /** 添加模式：点击画布即生成锚点 */
     addMode: false,
+    /** 画布覆盖层：是否显示音符锚点（独立内容始终显示） */
+    showAnchors: true,
+    /** 当前选中的独立内容 id */
+    selectedMetaId: null as string | null,
     /** 指定插入位置：在哪个锚点之后插入（下次画布点击生效，限同页） */
     pendingAfterId: null as string | null,
     zoom: 1,
@@ -91,6 +99,9 @@ export const useJianpuStore = defineStore('jianpu', {
     },
     anchorCount(state): number {
       return state.doc.anchors.length;
+    },
+    metaCount(state): number {
+      return state.doc.metas.length;
     },
   },
 
@@ -155,7 +166,7 @@ export const useJianpuStore = defineStore('jianpu', {
           .filter((l) => l.likelyNote)
           .map((l) => l.index);
         this.lastMessage = lines.length
-          ? `识别到 ${lines.length} 行，请勾选谱行后生成锚点（歌词行请取消勾选）`
+          ? `识别到 ${lines.length} 行（含调号/拍号等独立内容），请确认勾选后生成`
           : '未识别到内容，可手动添加锚点';
       } catch (err) {
         this.lastMessage = err instanceof Error ? err.message : '识别失败';
@@ -171,13 +182,42 @@ export const useJianpuStore = defineStore('jianpu', {
       this.selectedLines = [...this.selectedLines].sort((a, b) => a - b);
     },
 
-    /** 接受勾选行：每个符号在其数字下方生成锚点，按读序插入（后续锚点序号自动重排） */
+    /**
+     * 接受勾选行：
+     * - 谱行/文本行 → 每个符号在数字下方生成锚点，按读序插入（后续锚点序号自动重排）
+     * - 独立内容行（调号/拍号/速度块）→ 整块合并为一条独立内容，不生成逐音锚点
+     */
     acceptSelectedLines() {
       const pageIdx = this.currentPage;
       const created: JianpuAnchor[] = [];
+      const createdMetas: JianpuMeta[] = [];
       for (const li of this.selectedLines) {
         const line = this.detectedLines[li];
         if (!line) continue;
+        if (line.kind === 'meta') {
+          let x0 = 1;
+          let y0 = 1;
+          let x1 = 0;
+          let y1 = 0;
+          for (const t of line.tokens) {
+            x0 = Math.min(x0, t.x0);
+            y0 = Math.min(y0, t.y0);
+            x1 = Math.max(x1, t.x1);
+            y1 = Math.max(y1, t.y1);
+          }
+          createdMetas.push({
+            id: newId(),
+            page: pageIdx,
+            kind: 'other',
+            text: '',
+            x: clamp01(x0),
+            y: clamp01(y0),
+            w: clamp01(x1 - x0),
+            h: clamp01(y1 - y0),
+            source: 'auto',
+          });
+          continue;
+        }
         for (const t of line.tokens) {
           created.push(
             makeAnchor({
@@ -191,10 +231,38 @@ export const useJianpuStore = defineStore('jianpu', {
           );
         }
       }
-      if (!created.length) return;
-      insertAnchorsReadingOrder(this.doc, created);
+      if (!created.length && !createdMetas.length) return;
+      if (created.length) insertAnchorsReadingOrder(this.doc, created);
+      if (createdMetas.length) this.doc.metas.push(...createdMetas);
       this.doc.anchors = [...this.doc.anchors];
-      this.lastMessage = `已生成 ${created.length} 个锚点（其后锚点序号已自动重排）`;
+      this.doc.metas = [...this.doc.metas];
+      const parts: string[] = [];
+      if (created.length) parts.push(`已生成 ${created.length} 个锚点`);
+      if (createdMetas.length) {
+        parts.push(`${createdMetas.length} 条独立内容（请在右侧标注类型与内容）`);
+      }
+      parts.push('其后锚点序号已自动重排');
+      this.lastMessage = parts.join('；');
+    },
+
+    selectMeta(id: string | null) {
+      this.selectedMetaId = id;
+      if (id) this.selectedAnchorId = null;
+    },
+
+    updateMeta(id: string, patch: Partial<Pick<JianpuMeta, 'kind' | 'text'>>) {
+      const m = this.doc.metas.find((e) => e.id === id);
+      if (!m) return;
+      if (patch.kind !== undefined) m.kind = patch.kind as MetaKind;
+      if (patch.text !== undefined) m.text = patch.text;
+    },
+
+    deleteMeta(id: string) {
+      const i = this.doc.metas.findIndex((e) => e.id === id);
+      if (i !== -1) this.doc.metas.splice(i, 1);
+      this.doc.metas = [...this.doc.metas];
+      if (this.selectedMetaId === id) this.selectedMetaId = null;
+      this.lastMessage = '已删除独立内容';
     },
 
     clearDetection() {
@@ -244,6 +312,7 @@ export const useJianpuStore = defineStore('jianpu', {
 
     selectAnchor(id: string | null) {
       this.selectedAnchorId = id;
+      if (id) this.selectedMetaId = null;
     },
 
     updateAnchor(id: string, patch: Partial<Pick<JianpuAnchor, 'label' | 'x' | 'y' | 'line'>>) {

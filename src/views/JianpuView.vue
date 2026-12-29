@@ -4,8 +4,19 @@
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
+import type { DetectLineKind } from '@/domain/jianpuDetect';
 import JianpuCanvas from '@/components/jianpu/JianpuCanvas.vue';
 import AnchorList from '@/components/jianpu/AnchorList.vue';
+
+const KIND_NAMES: Record<DetectLineKind, string> = {
+  note: '谱行',
+  meta: '独立内容',
+  text: '文本行',
+};
+
+function kindLabel(k: DetectLineKind): string {
+  return KIND_NAMES[k];
+}
 
 const store = useJianpuStore();
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -99,28 +110,38 @@ onBeforeUnmount(() => {
       <button class="btn" type="button" @click="store.setZoom(store.zoom + 0.15)">＋</button>
       <button class="btn" type="button" @click="canvasRef?.fitZoom()">适应宽度</button>
 
-      <span class="stats">锚点 {{ store.anchorCount }}</span>
+      <button
+        class="btn"
+        :class="{ on: !store.showAnchors }"
+        type="button"
+        :title="store.showAnchors ? '隐藏锚点覆盖层，便于对照谱面' : '显示锚点覆盖层'"
+        @click="store.showAnchors = !store.showAnchors"
+      >
+        {{ store.showAnchors ? '隐藏锚点' : '显示锚点' }}
+      </button>
+
+      <span class="stats">锚点 {{ store.anchorCount }} · 独立内容 {{ store.metaCount }}</span>
       <span v-if="store.lastMessage" class="msg">{{ store.lastMessage }}</span>
       <button class="btn danger" type="button" @click="store.newDoc()">新建文档</button>
     </div>
 
     <div v-if="store.detectedLines.length" class="detect-panel">
       <span class="dp-label">
-        识别到 {{ store.detectedLines.length }} 行——勾选谱行（歌词/标题行请取消）：
+        识别到 {{ store.detectedLines.length }} 行——谱行/独立内容已自动分类，可调整勾选：
       </span>
       <div class="line-chips">
         <label
           v-for="l in store.detectedLines"
           :key="l.index"
           class="chip"
-          :class="{ on: store.selectedLines.includes(l.index) }"
+          :class="{ on: store.selectedLines.includes(l.index), meta: l.kind === 'meta' }"
         >
           <input
             type="checkbox"
             :checked="store.selectedLines.includes(l.index)"
             @change="store.toggleLine(l.index)"
           />
-          行 {{ l.index + 1 }}（{{ l.tokens.length }} 符号{{ l.likelyNote ? ' · 疑似谱行' : '' }}）
+          行 {{ l.index + 1 }}（{{ l.tokens.length }} 符号 · {{ kindLabel(l.kind) }}）
         </label>
       </div>
       <button
@@ -129,7 +150,7 @@ onBeforeUnmount(() => {
         :disabled="!store.selectedLines.length"
         @click="store.acceptSelectedLines()"
       >
-        生成锚点
+        生成锚点/独立内容
       </button>
       <button class="btn" type="button" @click="store.clearDetection()">忽略本次识别</button>
     </div>
@@ -241,6 +262,10 @@ onBeforeUnmount(() => {
 .chip.on {
   border-color: var(--accent);
   color: var(--accent);
+}
+.chip.meta.on {
+  border-color: #d97706;
+  color: #d97706;
 }
 .chip input {
   accent-color: var(--accent);

@@ -6,6 +6,7 @@
  */
 import { computed, ref } from 'vue';
 import { useJianpuStore } from '@/stores/jianpu';
+import { META_KIND_NAMES, type JianpuMeta } from '@/domain/jianpu';
 import type { DetectResultLine } from '@/domain/jianpuDetect';
 
 const store = useJianpuStore();
@@ -19,11 +20,32 @@ const stageHeight = computed(() => (page.value ? Math.round(page.value.height * 
 const pageAnchors = computed(() =>
   store.doc.anchors.filter((a) => a.page === store.currentPage),
 );
+const pageMetas = computed(() =>
+  store.doc.metas.filter((m) => m.page === store.currentPage),
+);
 const seqMap = computed(() => {
   const m = new Map<string, number>();
   store.doc.anchors.forEach((a, i) => m.set(a.id, i + 1));
   return m;
 });
+
+function metaStyle(m: JianpuMeta) {
+  return {
+    left: m.x * 100 + '%',
+    top: m.y * 100 + '%',
+    width: m.w * 100 + '%',
+    height: m.h * 100 + '%',
+  };
+}
+
+function metaLabel(m: JianpuMeta): string {
+  return META_KIND_NAMES[m.kind] + (m.text ? '：' + m.text : '');
+}
+
+function selectMeta(e: PointerEvent, id: string) {
+  e.stopPropagation();
+  store.selectMeta(id);
+}
 
 let dragId: string | null = null;
 
@@ -129,16 +151,31 @@ defineExpose({ fitZoom });
         :style="detectStyle(l)"
       ></div>
       <div
-        v-for="a in pageAnchors"
-        :key="a.id"
-        class="jp-anchor"
-        :class="{ sel: a.id === store.selectedAnchorId, manual: a.source === 'manual' }"
-        :style="{ left: a.x * 100 + '%', top: a.y * 100 + '%' }"
-        @pointerdown="onAnchorDown($event, a.id)"
+        v-for="m in pageMetas"
+        :key="m.id"
+        class="jp-meta"
+        :class="{ sel: m.id === store.selectedMetaId }"
+        :style="metaStyle(m)"
+        @pointerdown="selectMeta($event, m.id)"
       >
-        <div class="tick"></div>
-        <div class="tag"><span class="seq">{{ seqMap.get(a.id) }}</span>{{ a.label || '?' }}</div>
+        <div class="m-tag">{{ metaLabel(m) }}</div>
       </div>
+      <template v-if="store.showAnchors">
+        <div
+          v-for="a in pageAnchors"
+          :key="a.id"
+          class="jp-anchor"
+          :class="{ sel: a.id === store.selectedAnchorId, manual: a.source === 'manual' }"
+          :style="{ left: a.x * 100 + '%', top: a.y * 100 + '%' }"
+          @pointerdown="onAnchorDown($event, a.id)"
+        >
+          <div class="tick"></div>
+          <div class="tag">
+            <span class="seq">{{ seqMap.get(a.id) }}</span>
+            <span class="lbl">{{ a.label || '?' }}</span>
+          </div>
+        </div>
+      </template>
     </div>
   </div>
 </template>
@@ -184,44 +221,85 @@ defineExpose({ fitZoom });
   transform: translateX(-50%);
   cursor: grab;
   touch-action: none;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.45));
 }
 .jp-anchor:active {
   cursor: grabbing;
 }
 .jp-anchor .tick {
-  width: 2px;
-  height: 14px;
+  width: 3px;
+  height: 10px;
   margin: 0 auto;
   background: var(--accent);
-  border-radius: 1px;
+  border-radius: 1.5px;
 }
 .jp-anchor.manual .tick {
   background: #d97706;
 }
 .jp-anchor.sel .tick {
-  height: 20px;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.4);
+  height: 16px;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.5);
 }
+/* 锚点标签：实心强调色胶囊，与谱面黑色数字明显区分 */
 .jp-anchor .tag {
-  margin-top: 2px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   white-space: nowrap;
-  font-size: 11px;
-  line-height: 16px;
-  padding: 0 5px;
-  border-radius: 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--text);
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  color: #fff;
+  font-weight: 700;
+}
+.jp-anchor.manual .tag {
+  background: #d97706;
 }
 .jp-anchor.sel .tag {
-  border-color: var(--accent);
-  color: var(--accent);
+  outline: 2px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 1px;
 }
 .jp-anchor .seq {
   display: inline-block;
-  min-width: 16px;
-  margin-right: 3px;
+  min-width: 13px;
+  padding-left: 4px;
+  border-right: 1px solid rgba(255, 255, 255, 0.45);
+  padding-right: 4px;
+  font-size: 9px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.85);
+}
+.jp-anchor .lbl {
+  font-weight: 700;
+}
+/* 独立内容（调号/拍号/速度）：琥珀色虚线框 + 角标 */
+.jp-meta {
+  position: absolute;
+  border: 2px dashed #d97706;
+  border-radius: 4px;
+  background: rgba(217, 119, 6, 0.08);
+  cursor: pointer;
+}
+.jp-meta.sel {
+  border-style: solid;
+  background: rgba(217, 119, 6, 0.16);
+}
+.jp-meta .m-tag {
+  position: absolute;
+  left: 0;
+  bottom: -18px;
+  white-space: nowrap;
   font-size: 10px;
-  color: var(--text-muted);
+  line-height: 16px;
+  padding: 0 7px;
+  border-radius: 8px;
+  background: #d97706;
+  color: #fff;
+  font-weight: 600;
+  pointer-events: none;
 }
 </style>
