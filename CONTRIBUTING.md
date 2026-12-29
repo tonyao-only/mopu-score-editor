@@ -17,7 +17,8 @@
 ### 2.1 前置准备
 1. 注册 GitHub 账号，并把用户名告知维护者以获得邀请
 2. 安装 Git：<https://git-scm.com/downloads>（Windows 安装时一路默认即可）
-3. 其余运行依赖（Node/Rust 等）在项目骨架提交后，由本节补充说明
+3. 运行时依赖：**Node.js ≥ 20**（推荐 22 LTS，<https://nodejs.org/>）；克隆后执行 `npm install`
+4. 桌面壳（Tauri 2）接入后将在此补充 Rust 工具链要求
 
 ### 2.2 配置 SSH 密钥（推荐，一次配好长期使用）
 ```bash
